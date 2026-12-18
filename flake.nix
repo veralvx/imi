@@ -93,6 +93,11 @@
           common = {
             inherit version src;
             cargoLock.lockFile = ./Cargo.lock;
+            # nixpkgs 26.11+'s cargoSetupHook enables cargoUseSystemLibs by default
+            # (exporting ZSTD_SYS_USE_PKG_CONFIG=1), so zstd-sys probes pkg-config
+            # instead of compiling its vendored C sources.
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.zstd ];
           };
           # a check: one cargo command, offline against the vendored lock, a stamp for output
           cargoCheck =
