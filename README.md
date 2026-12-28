@@ -70,6 +70,10 @@ nix build github:veralvx/imi     # ./result/bin/imi
 nix run github:veralvx/imi -- --help
 ```
 
+`overlays.default` adds the same package, on the same toolchain, to your own nixpkgs as
+`pkgs.imi`. Where that nixpkgs is for one x86-64 processor (`hostPlatform.gcc.arch`), so is
+the binary.
+
 ## Usage
 
 ```
