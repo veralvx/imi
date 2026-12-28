@@ -7,10 +7,11 @@
 #   nix fmt              nixfmt, through treefmt; `nix fmt -- --ci` formats, and fails if that
 #                        changed a file
 #   nix flake check      clippy, rustfmt, rustdoc and the tests, the format (`nix fmt`'s
-#                        verdict) and both dev shells, offline in the sandbox; CI runs it on
+#                        verdict), the overlay and both dev shells, offline in the sandbox; CI runs it on
 #                        x86_64 and aarch64 (.github/workflows/nix.yml)
 #   nix build            the binary, as ./result/bin/imi
 #   nix run . -- --help  the binary, run
+#   overlays.default     `pkgs.imi` on the consumer's own nixpkgs
 #
 # Linux only: imi is a Linux block-device flasher (O_EXCL, O_DIRECT, BLKRRPART, sysfs), and
 # builds for nothing else. The tests the sandbox runs are the unprivileged ones; the loop-device
@@ -73,6 +74,7 @@
       perSystem =
         pkgs:
         let
+          inherit (pkgs.stdenv) hostPlatform;
           rust-bin = rust-overlay.lib.mkRustBin { } pkgs;
           toolchain = rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
           rustPlatform = pkgs.makeRustPlatform {
@@ -125,6 +127,15 @@
             common
             // {
               inherit pname;
+              # for the processor that the package set is for, where it names one
+              # (`hostPlatform.gcc.arch`), as nixpkgs' C compiler is told. On x86
+              # alone: LLVM has nixpkgs' names for its processors. By this variable,
+              # for cargo adds it to the rustflags that nixpkgs sets, and RUSTFLAGS
+              # would replace them
+              env = lib.optionalAttrs (hostPlatform.isx86_64 && hostPlatform.gcc ? arch) {
+                "CARGO_TARGET_${hostPlatform.rust.cargoEnvVarTarget}_RUSTFLAGS" =
+                  "-C target-cpu=${hostPlatform.gcc.arch}";
+              };
               cargoBuildFlags = [ "--package=${pname}" ];
               cargoTestFlags = [ "--workspace" ];
               # the sandbox has no /sys, and these tests probe the host's real one by design -- the
@@ -201,6 +212,22 @@
             # the formatter's verdict on the whole tree: what `nix fmt` would change fails it
             format = formatter.check ./.;
             inherit package;
+            # the overlay gives this derivation on this nixpkgs, and on one for a
+            # processor hands it to cargo
+            overlay =
+              let
+                tuned = import pkgs.path {
+                  localSystem = {
+                    system = "x86_64-linux";
+                    gcc.arch = "x86-64-v3";
+                  };
+                  overlays = [ overlay ];
+                };
+                flags = tuned.${pname}.CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS or "";
+              in
+              assert (pkgs.extend overlay).${pname}.drvPath == package.drvPath;
+              assert flags == "-C target-cpu=x86-64-v3";
+              package;
             # the dev shells built, not just evaluated: an input update that breaks a tool in
             # either fails here, before Dependabot's pull request can merge
             devShell = devShells.default;
@@ -210,6 +237,8 @@
         };
 
       bySystem = lib.genAttrs systems (system: perSystem nixpkgs.legacyPackages.${system});
+      # the package on the consumer's own nixpkgs, as `pkgs.imi`
+      overlay = final: _: { ${pname} = (perSystem final).packages.default; };
       output = name: lib.mapAttrs (_: outputs: outputs.${name}) bySystem;
     in
     {
@@ -217,5 +246,6 @@
       checks = output "checks";
       devShells = output "devShells";
       formatter = output "formatter";
+      overlays.default = overlay;
     };
 }
