@@ -71,8 +71,9 @@ nix run github:veralvx/imi -- --help
 ```
 
 `overlays.default` adds the same package, on the same toolchain, to your own nixpkgs as
-`pkgs.imi`. Where that nixpkgs is for one x86-64 processor (`hostPlatform.gcc.arch`), so is
-the binary.
+`pkgs.imi`. Nothing is tuned unless you ask for it: only where your nixpkgs is set to one
+x86-64 processor (`hostPlatform.gcc.arch`) is the binary compiled for that processor, and it
+may then not run on older ones.
 
 ## Usage
 
