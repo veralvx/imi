@@ -11,6 +11,7 @@
 #                        x86_64 and aarch64 (.github/workflows/nix.yml)
 #   nix build            the binary, as ./result/bin/imi
 #   nix run . -- --help  the binary, run
+#   overlays.default     `pkgs.imi` on the consumer's own nixpkgs
 #
 # Linux only: imi is a Linux block-device flasher (O_EXCL, O_DIRECT, BLKRRPART, sysfs), and
 # builds for nothing else. The tests the sandbox runs are the unprivileged ones; the loop-device
@@ -128,9 +129,11 @@
               inherit pname;
               # for the processor that the package set is for, where it names one
               # (`hostPlatform.gcc.arch`), as nixpkgs' C compiler is told; on x86 alone, whose
-              # names LLVM shares
+              # names LLVM shares. By this variable, for cargo adds it to the rustflags that
+              # nixpkgs sets, and RUSTFLAGS would replace them
               env = lib.optionalAttrs (hostPlatform.isx86_64 && hostPlatform.gcc ? arch) {
-                RUSTFLAGS = "-C target-cpu=${hostPlatform.gcc.arch}";
+                "CARGO_TARGET_${hostPlatform.rust.cargoEnvVarTarget}_RUSTFLAGS" =
+                  "-C target-cpu=${hostPlatform.gcc.arch}";
               };
               cargoBuildFlags = [ "--package=${pname}" ];
               cargoTestFlags = [ "--workspace" ];
@@ -208,8 +211,10 @@
             # the formatter's verdict on the whole tree: what `nix fmt` would change fails it
             format = formatter.check ./.;
             inherit package;
-            # the same derivation, by the overlay
-            overlay = (pkgs.extend overlay).${pname};
+            # the overlay gives this derivation on this nixpkgs
+            overlay =
+              assert (pkgs.extend overlay).${pname}.drvPath == package.drvPath;
+              package;
             # the dev shells built, not just evaluated: an input update that breaks a tool in
             # either fails here, before Dependabot's pull request can merge
             devShell = devShells.default;
