@@ -116,14 +116,7 @@ fn run_inner<E: Events + ?Sized>(config: &Config, events: &mut E) -> Result<Targ
     let (dev_size, dev_read_only) = query_dev_geometry_readonly(&dev_canon)
         .with_context(|| format!("query size/RO state of {}", dev_canon.display()))?;
 
-    if dev_read_only {
-        bail!(
-            "{} reports itself write-protected (BLKROGET). Check the physical \
-             RO switch or `blockdev --setro` state; refusing before any \
-             destructive step.",
-            dev_canon.display()
-        );
-    }
+    ensure_writable(dev_read_only, &dev_canon)?;
 
     // Minimum-size floor, checked here for the same reason as BLKROGET
     // above: Phase 3's wipe re-checks this bound (defense in depth), but
@@ -422,25 +415,73 @@ pub(crate) fn ensure_block_device(path: &Path) -> Result<()> {
 fn ensure_whole_disk(path: &Path) -> Result<()> {
     let kname = sysfs::kname_for_path(path)
         .with_context(|| format!("resolving kernel name for {}", path.display()))?;
-    // Order is load-bearing: `ensure_physical_or_loop` below accepts any
-    // kname starting with "loop", which includes the `loop0p1` nodes
-    // `losetup -P` creates. This refusal is what stops one reaching it.
-    if sysfs::is_partition(&kname) {
+    judge_whole_disk(
+        path,
+        &kname,
+        sysfs::is_partition(&kname),
+        sysfs::exists(&kname),
+        sysfs::has_backing_device(&kname),
+    )
+}
+
+/// The whole-disk decision, on what sysfs reported about `kname`.
+///
+/// Extracted from [`ensure_whole_disk`] so it is reachable without a
+/// device: removing the partition refusal left every unprivileged test
+/// green, because `sysfs::is_partition` had tests of its own and nothing
+/// tested that Phase 0 acts on its answer.
+///
+/// Order is load-bearing: `ensure_physical_or_loop` accepts any kname
+/// starting with "loop", which includes the `loop0p1` nodes `losetup -P`
+/// creates. The partition refusal is what stops one reaching it.
+///
+/// # Errors
+///
+/// Returns an error for a partition, for a kname sysfs does not list,
+/// and for a device that is neither physically backed nor a loop device.
+fn judge_whole_disk(
+    path: &Path,
+    kname: &str,
+    is_partition: bool,
+    exists: bool,
+    has_backing: bool,
+) -> Result<()> {
+    if is_partition {
         bail!(
-            "{} is a partition ({}), not a whole disk. \
+            "{} is a partition ({kname}), not a whole disk. \
              Pass the base device (e.g. /dev/sdb, not /dev/sdb1).",
-            path.display(),
-            kname
+            path.display()
         );
     }
-    if !sysfs::exists(&kname) {
+    if !exists {
         bail!(
-            "{} does not appear in /sys/class/block/{}; refusing to flash an unknown device",
-            path.display(),
-            kname
+            "{} does not appear in /sys/class/block/{kname}; refusing to flash an unknown device",
+            path.display()
         );
     }
-    ensure_physical_or_loop(&kname, sysfs::has_backing_device(&kname), path)?;
+    ensure_physical_or_loop(kname, has_backing, path)
+}
+
+/// Refuse a device that reports itself write-protected (`BLKROGET`).
+///
+/// Here rather than at the first write for the reason the size floor is:
+/// by Phase 3 the guard is armed, and a failed wipe would report an
+/// untouched device as inconsistent. Extracted so both directions are
+/// reachable without a device; the root-gated suite checks it on a
+/// `losetup --read-only` device as well.
+///
+/// # Errors
+///
+/// Returns an error when `read_only` is set.
+fn ensure_writable(read_only: bool, dev: &Path) -> Result<()> {
+    if read_only {
+        bail!(
+            "{} reports itself write-protected (BLKROGET). Check the physical \
+             RO switch or `blockdev --setro` state; refusing before any \
+             destructive step.",
+            dev.display()
+        );
+    }
     Ok(())
 }
 
@@ -670,7 +711,8 @@ mod tests {
     use super::{
         Config, WIPE_REGION, confirm_destruction, ensure_block_device, ensure_device_large_enough,
         ensure_distinct_paths, ensure_image_fits, ensure_image_has_data,
-        ensure_image_is_regular_file, ensure_physical_or_loop, file_type_name, is_same_file,
+        ensure_image_is_regular_file, ensure_physical_or_loop, ensure_whole_disk, ensure_writable,
+        file_type_name, is_same_file, judge_whole_disk,
     };
     use crate::common::image::{Compression, ImageReader, detect_compression};
     // Re-exported through the parent's own file-level imports.
@@ -729,6 +771,53 @@ mod tests {
         let err = super::run(&config, &mut crate::common::testing::Recorder::default())
             .expect_err("a contradictory config must be refused, not quietly accepted");
         assert!(err.to_string().contains("--skip-cooldown"), "{err}");
+    }
+
+    /// The whole-disk decision: a partition is refused even when it
+    /// is a loop partition, which the physical-or-loop check alone would
+    /// accept; an unknown kname is refused; a whole loop or physical disk
+    /// passes.
+    /// `ensure_whole_disk` is the I/O around [`judge_whole_disk`]; this
+    /// pins that it reaches a verdict at all rather than waving a path
+    /// through. A regular file has no kernel name, so it must be refused
+    /// before any judgement, with the path in the message.
+    #[test]
+    fn whole_disk_check_refuses_a_path_that_is_not_a_block_device() {
+        let p = TempPath::new("not-a-disk");
+        std::fs::write(&*p, b"x").unwrap();
+        let err = ensure_whole_disk(&p).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("resolving kernel name"), "{msg}");
+        assert!(msg.contains(&*p.to_string_lossy()), "{msg}");
+    }
+
+    #[test]
+    fn whole_disk_decision_refuses_partitions_before_the_loop_exemption() {
+        let p = Path::new("/dev/loop0p1");
+        let loop_part = judge_whole_disk(p, "loop0p1", true, true, false).unwrap_err();
+        assert!(loop_part.to_string().contains("is a partition (loop0p1)"), "{loop_part}");
+        let disk_part =
+            judge_whole_disk(Path::new("/dev/sdb1"), "sdb1", true, true, true).unwrap_err();
+        assert!(disk_part.to_string().contains("is a partition (sdb1)"), "{disk_part}");
+
+        let unknown =
+            judge_whole_disk(Path::new("/dev/sdz"), "sdz", false, false, true).unwrap_err();
+        assert!(unknown.to_string().contains("does not appear"), "{unknown}");
+
+        judge_whole_disk(Path::new("/dev/loop0"), "loop0", false, true, false).unwrap();
+        judge_whole_disk(Path::new("/dev/sdb"), "sdb", false, true, true).unwrap();
+        let mapper =
+            judge_whole_disk(Path::new("/dev/dm-0"), "dm-0", false, true, false).unwrap_err();
+        assert!(mapper.to_string().contains("virtual/stacked"), "{mapper}");
+    }
+
+    /// A write-protected device is refused and a writable one is not.
+    #[test]
+    fn write_protect_check_refuses_only_a_read_only_device() {
+        let dev = Path::new("/dev/sdb");
+        let err = ensure_writable(true, dev).unwrap_err();
+        assert!(err.to_string().contains("/dev/sdb reports itself write-protected"), "{err}");
+        ensure_writable(false, dev).unwrap();
     }
 
     /// The data check in both directions, on the decision alone.

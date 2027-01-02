@@ -509,10 +509,41 @@ branches on and ask which fixture produces each:
 | device changed after probe | `truncate` + `losetup -c`                | `a_device_that_changes_size_after_probing_is_refused`         |
 | device ≠ image             | flash, then alter the image              | `verification_detects_a_device_that_does_not_match_the_image` |
 | interrupted mid-write      | `--throttle` + `SIGINT` to a child       | `an_interrupted_flash_warns_that_the_device_is_unsafe`        |
+| partition as target        | `losetup --partscan` + `addpart`         | `a_partition_is_refused_as_a_target`                          |
+| write-protected target     | `losetup --read-only`                    | `a_write_protected_device_is_refused`                         |
+| image with no data         | an empty file, or a compressed empty one | `an_empty_image_is_refused_before_the_wipe`                   |
+
+The partition fixture uses `addpart` (`BLKPG_ADD_PARTITION`) rather than
+a partition table because this container's kernel has no table parsers
+(`CONFIG_MSDOS_PARTITION` and `CONFIG_EFI_PARTITION` are off), so a
+table written to a loop device produces no partition nodes. The ioctl
+needs no parser.
 
 Still unreachable here: stacked volumes (LVM/md/dm holders) and an
 automount that reappears during Phase 7's retry loop. Both need
-device-mapper or a running udisks2, neither of which this container has.
+device-mapper or a running udisks2, neither of which this container has
+(`CONFIG_MD` and `CONFIG_BLK_DEV_DM` are off). The stacked-volume
+refusal is covered without them: its decision is
+`mount::judge_holders`, unit-tested for every holder kind, and unit tests
+in `phase_1.rs` and `phase_2.rs` fail if either phase stops calling it.
+
+Two durability calls have no test that fails when they are removed, and
+cannot have one against a loop device:
+
+- **`BLKFLSBUF` before verify** (`phase_5.rs`). It makes Phase 5b read
+  the medium rather than the page cache. On a loop device the "medium"
+  is the backing file's page cache, so a stale read and a fresh one
+  return the same bytes. Catching its removal needs a device whose
+  cache and medium can differ: real hardware, or fault injection.
+- **`fdatasync` after the write loop** (`phase_4.rs`). Its effect is
+  masked twice over in every run: `BLKFLSBUF` syncs the block device
+  before invalidating its cache, and the last close of a block device
+  syncs it too. Catching its removal needs `--skip-verification` _and_
+  a way to observe the device before the close, which again means fault
+  injection at the syscall.
+
+Both are kept for the reasons their comments give; neither is
+redundant on hardware.
 
 Any test that creates such a state must clean it up **before** its
 assertions, not after: a failed assertion otherwise leaves a mount or a

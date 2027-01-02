@@ -128,6 +128,32 @@ fn open_exclusive(path: &Path) -> Result<File> {
 mod tests {
 
     use super::CLAIM_FLAGS;
+    use crate::common::context::Target;
+    use crate::common::mount::TargetDevts;
+    use crate::common::testing::TempPath;
+
+    /// Phase 2 repeats the stacked-volume refusal under its claim.
+    ///
+    /// The same reasoning as Phase 1's call-site test: the decision is
+    /// tested in `mount`, and this pins that the phase makes the call.
+    /// A regular file stands in for the device, because `O_EXCL` without
+    /// `O_CREAT` is ignored on anything but a block device, so the claim
+    /// succeeds and the stacked-volume lookup on the fixture's unknown
+    /// kernel name is the step that fails. With the call removed, the
+    /// phase goes on to the identity re-check, and this test fails.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri's open() rejects O_EXCL without O_CREAT, which the claim uses")]
+    fn phase_2_rechecks_stacked_volumes_under_the_claim() {
+        let node = TempPath::new("phase-2-stacked");
+        std::fs::write(&node, b"stand-in device").unwrap();
+        let target = Target::for_test(node.to_path_buf());
+        let devts = TargetDevts::from_set_for_test(std::collections::HashSet::new());
+
+        let err = super::run(target, &devts, &mut ()).expect_err("an unknown disk is refused");
+        let text = format!("{err:#}");
+        assert!(text.contains("Phase 2: re-checking stacked volumes under lock"), "{text}");
+        assert_eq!(err.device_state(), crate::DeviceState::Untouched, "{text}");
+    }
 
     /// The claim must actually request exclusivity.
     ///

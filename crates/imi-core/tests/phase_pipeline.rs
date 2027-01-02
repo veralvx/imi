@@ -88,9 +88,16 @@ struct Loop {
 impl Loop {
     /// Attach a fresh loop device over a backing file filled with `fill`.
     fn attach(tag: &str, fill: u8) -> Self {
+        Self::attach_with(tag, fill, &[])
+    }
+
+    /// [`Loop::attach`], passing `flags` to `losetup` as well — such as
+    /// `--read-only` or `--partscan`.
+    fn attach_with(tag: &str, fill: u8, flags: &[&str]) -> Self {
         let backing = std::env::temp_dir().join(format!("imi-phase-{tag}-{}", std::process::id()));
         std::fs::write(&backing, vec![fill; BACKING_LEN]).expect("write backing file");
         let out = Command::new("losetup")
+            .args(flags)
             .arg("--find")
             .arg("--show")
             .arg(&backing)
@@ -960,4 +967,61 @@ fn an_empty_image_is_refused_before_the_wipe() {
         assert_eq!(err.device_state(), imi_core::DeviceState::Untouched, "{format}: {text}");
         assert!(backing.iter().all(|&b| b == 0xA5), "{format}: the device was written");
     }
+}
+
+/// A partition is refused as a target, on a live device.
+///
+/// Phase 0's whole-disk check is what stops it, and it must run before
+/// the physical-or-loop check, which accepts every kname starting with
+/// `loop` — `loop0p1` included. Removing the partition refusal used to
+/// leave every suite green.
+///
+/// The partition is added with `addpart` (`BLKPG_ADD_PARTITION`) rather
+/// than by writing a partition table: the ioctl needs no table parser in
+/// the kernel, and some kernels (this project's development container
+/// among them) are built without any.
+#[test]
+#[ignore = "requires root, a free loop device and addpart"]
+fn a_partition_is_refused_as_a_target() {
+    let image = raw_image("partition", 4096);
+    let dev = Loop::attach_with("partition", 0x3C, &["--partscan"]);
+    let added = Command::new("addpart").args([&dev.node, "1", "2048", "4096"]).status();
+    if !added.is_ok_and(|s| s.success()) {
+        let _rm = std::fs::remove_file(&image);
+        missing_tooling("addpart", "the partition refusal on a live device");
+    }
+    let partition = format!("{}p1", dev.node);
+
+    let result = imi_core::phases::phase_0::run(&config_for(&image, &partition), &mut ());
+    let _delpart = Command::new("delpart").args([&dev.node, "1"]).status();
+    let _rm = std::fs::remove_file(&image);
+
+    let err = result.expect_err("a partition must be refused as a target");
+    let text = format!("{err:#}");
+    assert!(text.contains("is a partition"), "the whole-disk check must fire: {text}");
+    assert_eq!(err.kind(), imi_core::ErrorKind::Refused, "{text}");
+    assert_eq!(err.device_state(), imi_core::DeviceState::Untouched, "{text}");
+}
+
+/// A write-protected device is refused in Phase 0, before any prompt.
+///
+/// `losetup --read-only` sets the flag `BLKROGET` reports, which is the
+/// flag a stick's physical lock switch sets. Without this refusal the
+/// first sign of it is Phase 3's wipe failing with the guard armed,
+/// which reports an untouched device as being in an inconsistent state.
+#[test]
+#[ignore = "requires root and a free loop device"]
+fn a_write_protected_device_is_refused() {
+    let image = raw_image("read-only", 4096);
+    let dev = Loop::attach_with("read-only", 0x5A, &["--read-only"]);
+
+    let result = imi_core::phases::phase_0::run(&config_for(&image, &dev.node), &mut ());
+    let _rm = std::fs::remove_file(&image);
+
+    let err = result.expect_err("a write-protected device must be refused");
+    let text = format!("{err:#}");
+    assert!(text.contains("write-protected"), "the BLKROGET check must fire: {text}");
+    assert_eq!(err.kind(), imi_core::ErrorKind::Refused, "{text}");
+    assert_eq!(err.device_state(), imi_core::DeviceState::Untouched, "{text}");
+    assert!(dev.read_backing().iter().all(|&b| b == 0x5A), "the device was written");
 }

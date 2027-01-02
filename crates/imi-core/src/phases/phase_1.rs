@@ -63,3 +63,28 @@ fn run_inner<E: Events + ?Sized>(target: &Target, events: &mut E) -> Result<Targ
 
     Ok(devts)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crate::common::context::Target;
+
+    /// Phase 1 consults the stacked-volume refusal, first.
+    ///
+    /// Nothing unprivileged can create a holder, so the refusal itself is
+    /// tested on its decision (`mount::judge_holders`). What that cannot
+    /// show is that the phase calls it: deleting the call left every
+    /// suite green. The fixture target names a kernel device sysfs does
+    /// not list, so the stacked-volume lookup is the step that fails, and
+    /// the context it fails under names it. With the call removed, the
+    /// failure moves to the devt-set step, and this test fails.
+    #[test]
+    fn phase_1_starts_with_the_stacked_volume_check() {
+        let target = Target::for_test(PathBuf::from("/dev/imi-no-such-disk"));
+        let err = super::run(&target, &mut ()).expect_err("an unknown disk must be refused");
+        let text = format!("{err:#}");
+        assert!(text.contains("Phase 1: rejecting active stacked volumes"), "{text}");
+        assert_eq!(err.device_state(), crate::DeviceState::Untouched, "{text}");
+    }
+}

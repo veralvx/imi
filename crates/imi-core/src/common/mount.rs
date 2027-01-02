@@ -597,10 +597,34 @@ pub(crate) fn classify_dm_uuid(uuid: &str) -> DmHolderKind {
 pub(crate) fn reject_active_stacked_volumes(disk_kname: &str) -> Result<()> {
     // Sorted so the "first offender" named in the error is
     // deterministic run-to-run (HashSet iteration order is not).
-    let mut holders: Vec<String> = sysfs::disk_holders(disk_kname)?.into_iter().collect();
+    let mut holders: Vec<(String, Option<String>)> = sysfs::disk_holders(disk_kname)?
+        .into_iter()
+        .map(|holder| {
+            let uuid = sysfs::dm_uuid(&holder);
+            (holder, uuid)
+        })
+        .collect();
     holders.sort();
-    for holder in &holders {
-        let Some(uuid) = sysfs::dm_uuid(holder) else {
+    judge_holders(disk_kname, &holders)
+}
+
+/// The stacked-volume decision, on each holder's name and DM UUID.
+///
+/// Extracted from [`reject_active_stacked_volumes`] so the refusal is
+/// reachable without device-mapper: nothing in an unprivileged run, or
+/// in a container without DM and MD, can create a holder, so deleting
+/// the whole refusal used to leave every suite green.
+///
+/// `holders` pairs each holder's kernel name with its `dm/uuid`, `None`
+/// for a holder that is not a DM device.
+///
+/// # Errors
+///
+/// Returns an error naming the first holder, in the order given, that
+/// carries or must be presumed to carry live data.
+fn judge_holders(disk_kname: &str, holders: &[(String, Option<String>)]) -> Result<()> {
+    for (holder, uuid) in holders {
+        let Some(uuid) = uuid else {
             // Non-DM holder. Name MD explicitly (the common case);
             // everything else is an unclassifiable stacking driver
             // (bcache, drbd, a future subsystem) — fail closed and
@@ -616,7 +640,7 @@ pub(crate) fn reject_active_stacked_volumes(disk_kname: &str) -> Result<()> {
                  Detach it manually before flashing; refusing to guess."
             );
         };
-        let kind = classify_dm_uuid(&uuid);
+        let kind = classify_dm_uuid(uuid);
         if kind.is_live_data() {
             bail!(
                 "target disk '{disk_kname}' has an active {} holder ({holder}); \
@@ -631,6 +655,45 @@ pub(crate) fn reject_active_stacked_volumes(disk_kname: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- judge_holders -------------------------------------------------
+
+    /// The stacked-volume decision in both directions: nothing stacked
+    /// and kpartx mappings pass; every live-data kind, every unknown DM
+    /// UUID, MD, and any other non-DM holder is refused, naming it.
+    #[test]
+    fn judge_holders_refuses_every_live_stack_and_passes_kpartx() {
+        let dm = |name: &str, uuid: &str| (name.to_owned(), Some(uuid.to_owned()));
+        let plain = |name: &str| (name.to_owned(), None);
+
+        judge_holders("sdb", &[]).unwrap();
+        judge_holders("sdb", &[dm("dm-0", "part1-mpath-abc"), dm("dm-1", "part2-x")]).unwrap();
+
+        for (uuid, label) in [
+            ("LVM-abc", "LVM"),
+            ("CRYPT-LUKS2-abc", "CRYPT"),
+            ("mpath-abc", "mpath"),
+            ("DMRAID-abc", "DMRAID"),
+        ] {
+            let refused = judge_holders("sdb", &[dm("dm-3", uuid)]).unwrap_err().to_string();
+            assert!(refused.contains(&format!("active {label} holder (dm-3)")), "{refused}");
+        }
+        for uuid in ["VDO-abc", "", "part-abc"] {
+            let refused = judge_holders("sdb", &[dm("dm-4", uuid)]).unwrap_err().to_string();
+            assert!(refused.contains("(dm-4)"), "an unknown DM UUID {uuid:?} is live: {refused}");
+        }
+
+        let md = judge_holders("sdb", &[plain("md127")]).unwrap_err().to_string();
+        assert!(md.contains("MD raid holder (md127)"), "{md}");
+        let other = judge_holders("sdb", &[plain("bcache0")]).unwrap_err().to_string();
+        assert!(other.contains("'bcache0' that imi cannot classify"), "{other}");
+
+        // A synthetic mapping ahead of a live one does not excuse it.
+        let mixed = judge_holders("sdb", &[dm("dm-0", "part1-x"), dm("dm-1", "LVM-y")])
+            .unwrap_err()
+            .to_string();
+        assert!(mixed.contains("LVM holder (dm-1)"), "{mixed}");
+    }
 
     // -- unescape_proc_octal --------------------------------------------
 

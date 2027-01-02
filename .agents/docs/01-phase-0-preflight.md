@@ -23,17 +23,19 @@ are kept pure and unit-tested; `run` does the I/O and calls them. When
 adding a check, follow the same split (see _Keeping safety decisions
 testable_ in `AGENTS.md`).
 
-| decision                               | function                       |
-| -------------------------------------- | ------------------------------ |
-| image and target are the same path     | `ensure_distinct_paths`        |
-| device below the head+tail wipe floor  | `ensure_device_large_enough`   |
-| raw image larger than the device       | `ensure_image_fits`            |
-| image decodes to at least one byte     | `ensure_image_has_data`        |
-| target is a block device               | `ensure_block_device`          |
-| image is a regular file                | `ensure_image_is_regular_file` |
-| target is physical or a loop device    | `ensure_physical_or_loop`      |
-| image is the target's own backing file | `is_same_file`                 |
-| may we destroy this device             | `confirm_destruction`          |
+| decision                                | function                       |
+| --------------------------------------- | ------------------------------ |
+| image and target are the same path      | `ensure_distinct_paths`        |
+| device below the head+tail wipe floor   | `ensure_device_large_enough`   |
+| raw image larger than the device        | `ensure_image_fits`            |
+| image decodes to at least one byte      | `ensure_image_has_data`        |
+| target is a block device                | `ensure_block_device`          |
+| image is a regular file                 | `ensure_image_is_regular_file` |
+| target is physical or a loop device     | `ensure_physical_or_loop`      |
+| target is a whole disk, not a partition | `judge_whole_disk`             |
+| target is not write-protected           | `ensure_writable`              |
+| image is the target's own backing file  | `is_same_file`                 |
+| may we destroy this device              | `confirm_destruction`          |
 
 The size figure on the banner moved to the binary with the banner
 itself (`crates/imi/src/ui.rs::human_size`, which scales to the largest
@@ -338,9 +340,10 @@ sudo ./target/release/imi -i /tmp/img.iso -d /dev/null
 # Ought to fail at whole-disk check. Confirmed on hardware 2026-08-02:
 #   error: /dev/sdc1 is a partition (sdc1), not a whole disk.
 #          Pass the base device (e.g. /dev/sdb, not /dev/sdb1).
-# This one cannot be reproduced against a plain loop device — the loop
-# driver creates no partition nodes without `max_part` — so it went
-# unexercised until a real partitioned stick was available.
+# Against a loop device, `losetup --partscan` plus `addpart` makes one
+# without a partition table (so without the kernel's table parsers,
+# which some kernels lack): encoded as `a_partition_is_refused_as_a_target`
+# in the phase_pipeline suite.
 sudo ./target/release/imi -i /tmp/img.iso -d /dev/sda1
 
 # Ought to fail at image-on-target check (image on the disk being flashed).
