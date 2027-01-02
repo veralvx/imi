@@ -49,7 +49,7 @@ use crate::common::cancel::cancellable_sleep;
 use crate::common::context::FlashOutcome;
 use crate::common::direct_io::set_direct;
 use crate::common::guard::{ArmedGuard, ArmedPhase};
-use crate::common::image::{Compression, ImageReader};
+use crate::common::image::{self, Compression, ImageReader};
 use crate::common::session::ArmedSession;
 use crate::common::throttle::chunk_target_nanos;
 use crate::error::Cancelled;
@@ -165,8 +165,8 @@ fn flash_serial<E: Events + ?Sized>(
 
         let start = chunk_target_nanos.map(|_| Instant::now());
 
-        let filled =
-            fill_buffer(&mut reader, buf.as_mut_slice()).context("reading from image stream")?;
+        let filled = image::read_full_best_effort(&mut reader, buf.as_mut_slice())
+            .context("reading from image stream")?;
 
         // Loop-body invariants (capacity check, O_DIRECT-vs-tail
         // dispatch, accounting) live in the shared helper per the
@@ -325,7 +325,7 @@ fn flash_finalize(guard: &ArmedGuard) -> Result<()> {
 }
 
 /// Items the worker sends to the writer: a filled buffer plus its valid
-/// byte count, or a fatal worker-side error (a `fill_buffer` failure,
+/// byte count, or a fatal worker-side error (a `read_full_best_effort` failure,
 /// already wrapped with the same context string the serial arm uses so
 /// operator-visible error chains are identical across arms).
 type FilledItem = Result<(AlignedBuf, usize)>;
@@ -403,7 +403,7 @@ fn worker_loop<R: Read>(
 
         // 3. Fill from the decompressor. Same context string as the
         //    serial arm so error chains are arm-independent.
-        let filled = match fill_buffer(&mut reader, buf.as_mut_slice()) {
+        let filled = match image::read_full_best_effort(&mut reader, buf.as_mut_slice()) {
             Ok(n) => n,
             Err(e) => {
                 let wrapped =
@@ -607,30 +607,6 @@ fn flash_pipelined<R: Read + Send + 'static, E: Events + ?Sized>(
     Ok(FlashOutcome { bytes_written: total })
 }
 
-/// Fill `dst` with bytes from `reader`. Returns the number of bytes actually
-/// placed in `dst`. Short reads are re-driven until the buffer is full or
-/// the reader hits EOF.
-#[expect(
-    clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
-    reason = "loop invariant: filled < dst.len() at the index site, and \
-              n <= dst.len() - filled per the Read contract, so filled + n \
-              cannot overflow dst.len(), let alone usize"
-)]
-fn fill_buffer<R: Read>(reader: &mut R, dst: &mut [u8]) -> std::io::Result<usize> {
-    let mut filled = 0;
-    while filled < dst.len() {
-        match reader.read(&mut dst[filled..]) {
-            Ok(0) => break, // EOF
-            Ok(n) => filled += n,
-            // Retry: EINTR is transparent to the caller.
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(filled)
-}
-
 /// If writing `len` bytes at `offset` stays within a device of `dev_size`
 /// bytes, return the end offset (`offset + len`); otherwise `None`.
 /// Overflow-safe: an offset+len that overflows `u64` trivially exceeds any
@@ -750,129 +726,6 @@ mod tests {
                 "ErrorKind::{kind:?} should not be classified as capacity"
             );
         }
-    }
-
-    // -- fill_buffer ----------------------------------------------------
-
-    /// Happy path: reader has more data than the destination; we fill
-    /// the buffer exactly and return.
-    #[test]
-    fn fill_buffer_fills_when_data_abundant() {
-        let data: Vec<u8> = (0..100).cycle().take(8192).collect();
-        let mut r = Cursor::new(data.clone());
-        let mut dst = vec![0_u8; 4096];
-        let n = fill_buffer(&mut r, &mut dst).unwrap();
-        assert_eq!(n, 4096);
-        assert_eq!(&*dst, &data[..4096]);
-    }
-
-    /// EOF before the buffer is full: returns the partial fill count.
-    /// This is the *signal* that we've reached the end of the image —
-    /// downstream code uses `filled < BUF_SIZE` to identify the tail
-    /// chunk.
-    #[test]
-    fn fill_buffer_returns_partial_on_eof() {
-        let data = vec![0xCD_u8; 1500];
-        let mut r = Cursor::new(data);
-        let mut dst = vec![0_u8; 4096];
-        let n = fill_buffer(&mut r, &mut dst).unwrap();
-        assert_eq!(n, 1500);
-        assert!(dst[..1500].iter().all(|&b| b == 0xCD));
-        assert!(dst[1500..].iter().all(|&b| b == 0)); // unfilled remains 0
-    }
-
-    /// Empty input: must return Ok(0), not an error. Downstream uses
-    /// this to detect EOF on the first iteration.
-    #[test]
-    fn fill_buffer_returns_zero_on_empty_input() {
-        let mut r = Cursor::new(Vec::<u8>::new());
-        let mut dst = vec![0_u8; 4096];
-        let n = fill_buffer(&mut r, &mut dst).unwrap();
-        assert_eq!(n, 0);
-    }
-
-    /// Short reads: a reader that returns small chunks must be
-    /// re-driven until the destination is full. `flate2`'s `Read` impl
-    /// can return arbitrarily small chunks; our caller wires them
-    /// straight into 4 MiB-aligned writes, so re-driving short reads
-    /// is non-optional.
-    #[test]
-    fn fill_buffer_redrives_short_reads() {
-        struct Trickle<'a> {
-            data: &'a [u8],
-            pos: usize,
-            chunk: usize,
-        }
-        impl Read for Trickle<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                let avail = self.data.len() - self.pos;
-                let n = self.chunk.min(buf.len()).min(avail);
-                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-                self.pos += n;
-                Ok(n)
-            }
-        }
-        let data: Vec<u8> = (0..255_u8).cycle().take(5000).collect();
-        let mut r = Trickle { data: &data, pos: 0, chunk: 17 }; // tiny chunks
-        let mut dst = vec![0_u8; 4096];
-        let n = fill_buffer(&mut r, &mut dst).unwrap();
-        assert_eq!(n, 4096);
-        assert_eq!(&*dst, &data[..4096]);
-    }
-
-    /// `Interrupted` errors (EINTR from a signal) must be retried, not
-    /// propagated. Without this, a SIGCHLD or any spurious signal during
-    /// a slow read would abort the flash.
-    #[test]
-    fn fill_buffer_retries_on_interrupted() {
-        struct ThenSucceed {
-            interrupts_left: u32,
-            data: Vec<u8>,
-            pos: usize,
-        }
-        impl Read for ThenSucceed {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if self.interrupts_left > 0 {
-                    self.interrupts_left -= 1;
-                    return Err(std::io::Error::from(ErrorKind::Interrupted));
-                }
-                let avail = self.data.len() - self.pos;
-                let n = avail.min(buf.len());
-                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-                self.pos += n;
-                Ok(n)
-            }
-        }
-        let mut r = ThenSucceed { interrupts_left: 5, data: vec![0x42; 100], pos: 0 };
-        let mut dst = vec![0_u8; 50];
-        let n = fill_buffer(&mut r, &mut dst).unwrap();
-        assert_eq!(n, 50);
-        assert!(dst.iter().all(|&b| b == 0x42));
-    }
-
-    /// Non-interrupted IO errors propagate.
-    #[test]
-    fn fill_buffer_propagates_other_errors() {
-        struct Failing;
-        impl Read for Failing {
-            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::other("synthetic failure"))
-            }
-        }
-        let mut r = Failing;
-        let mut dst = vec![0_u8; 100];
-        let err = fill_buffer(&mut r, &mut dst).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Other);
-    }
-
-    /// Empty destination buffer is a no-op that returns 0 cleanly,
-    /// regardless of what the reader has available.
-    #[test]
-    fn fill_buffer_zero_length_dst_is_noop() {
-        let mut r = Cursor::new(vec![1_u8, 2, 3, 4]);
-        let mut dst: [u8; 0] = [];
-        let n = fill_buffer(&mut r, &mut dst).unwrap();
-        assert_eq!(n, 0);
     }
 
     // ------------------------------------------------------------------

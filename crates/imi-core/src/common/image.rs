@@ -102,8 +102,20 @@ pub(crate) fn detect_compression(path: &Path) -> Result<Compression> {
 }
 
 /// Read up to `buf.len()` bytes, returning however many we actually got.
-/// Tolerates short files (a 3-byte file is still a legitimate image, just a
-/// trivially small one).
+///
+/// Short reads are re-driven until the buffer is full or the reader hits
+/// EOF, and `Interrupted` is retried. A count below `buf.len()` therefore
+/// means EOF, and never a reader that merely returned early, which is
+/// what each caller relies on:
+///
+/// - compression detection, where a short file (three bytes is still a
+///   legitimate image, just a trivially small one) must classify rather
+///   than fail;
+/// - Phase 0's data check, which reads one byte to prove the image is not
+///   empty;
+/// - Phase 4's flash loop, where a short fill marks the tail chunk, the
+///   only one written without `O_DIRECT`. A decoder returning early
+///   mid-stream would otherwise be mistaken for the end of the image.
 #[expect(
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
@@ -428,6 +440,57 @@ mod tests {
         let n = read_full_best_effort(&mut r, &mut buf).unwrap();
         assert_eq!(n, 3);
         assert_eq!(&buf[..3], &[0x42, 0x5A, 0x68]);
+    }
+
+    /// Happy path: reader has more data than the destination; we fill
+    /// the buffer exactly and return.
+    #[test]
+    fn read_full_best_effort_fills_when_data_abundant() {
+        let data: Vec<u8> = (0..100).cycle().take(8192).collect();
+        let mut r = io::Cursor::new(data.clone());
+        let mut dst = vec![0_u8; 4096];
+        let n = read_full_best_effort(&mut r, &mut dst).unwrap();
+        assert_eq!(n, 4096);
+        assert_eq!(&*dst, &data[..4096]);
+    }
+
+    /// Short reads: a reader that returns small chunks must be
+    /// re-driven until the destination is full. `flate2`'s `Read` impl
+    /// can return arbitrarily small chunks; our caller wires them
+    /// straight into 4 MiB-aligned writes, so re-driving short reads
+    /// is non-optional.
+    #[test]
+    fn read_full_best_effort_redrives_short_reads() {
+        struct Trickle<'a> {
+            data: &'a [u8],
+            pos: usize,
+            chunk: usize,
+        }
+        impl Read for Trickle<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let avail = self.data.len() - self.pos;
+                let n = self.chunk.min(buf.len()).min(avail);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        let data: Vec<u8> = (0..255_u8).cycle().take(5000).collect();
+        let mut r = Trickle { data: &data, pos: 0, chunk: 17 }; // tiny chunks
+        let mut dst = vec![0_u8; 4096];
+        let n = read_full_best_effort(&mut r, &mut dst).unwrap();
+        assert_eq!(n, 4096);
+        assert_eq!(&*dst, &data[..4096]);
+    }
+
+    /// Empty destination buffer is a no-op that returns 0 cleanly,
+    /// regardless of what the reader has available.
+    #[test]
+    fn read_full_best_effort_zero_length_dst_is_noop() {
+        let mut r = io::Cursor::new(vec![1_u8, 2, 3, 4]);
+        let mut dst: [u8; 0] = [];
+        let n = read_full_best_effort(&mut r, &mut dst).unwrap();
+        assert_eq!(n, 0);
     }
 
     /// Empty file: returns 0 bytes, classifies to Raw downstream.

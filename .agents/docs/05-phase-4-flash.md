@@ -18,7 +18,7 @@ the same `process_chunk` call in both.
 ImageReader (Raw / Gzip / Xz / Bzip2 / Zstd)
     │
     ▼
-fill_buffer(reader, &mut aligned_buf)        ← short-read tolerant
+read_full_best_effort(reader, &mut aligned_buf) ← short-read tolerant
     │   loops Read::read until aligned_buf
     │   is full or EOF
     ▼
@@ -130,7 +130,7 @@ the device's preferred I/O size. A naïve `read_into_pwrite` produces
 wildly variable write sizes, breaking the `O_DIRECT` length invariant.
 
 ```rust
-fn fill_buffer<R: Read>(r: &mut R, dst: &mut [u8]) -> io::Result<usize> {
+fn read_full_best_effort<R: Read>(r: &mut R, dst: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < dst.len() {
         match r.read(&mut dst[filled..]) {
@@ -148,6 +148,12 @@ The fill loop coalesces decoder output into exactly-`BUF_SIZE` chunks.
 A short read at the end means we hit EOF; the residual is treated as
 the tail. `Interrupted` is retried (signal during `read` doesn't
 abort us; only the cancel flag does).
+
+The loop lives in `common/image.rs` as `read_full_best_effort`, shared
+with compression detection and Phase 0's data check. Phase 4 once kept
+its own copy, `fill_buffer`, identical token for token; two copies of a
+loop whose short count is the tail-chunk signal could drift apart
+silently, so there is one.
 
 ## Tail handling
 

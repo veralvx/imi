@@ -31,14 +31,14 @@ environment does not have. Treat the _shape_ — which column dominates —
 as the durable part; the absolute numbers are a decade-old hardware
 generation away from being re-checkable here.
 
-| Stage                      | Time, NVMe source → USB 3.0 target | CPU-bound?                       |
-| -------------------------- | ---------------------------------- | -------------------------------- |
-| `fill_buffer`, raw         | <1 ms                              | no — disk read                   |
-| `fill_buffer`, gzip / zstd | ~2–5 ms                            | modestly                         |
-| `fill_buffer`, xz          | ~15–40 ms                          | **yes, comparable to the write** |
-| `fill_buffer`, bzip2       | ~30–80 ms                          | **yes, typically exceeds it**    |
-| `write_direct`, USB 3.0    | ~30–50 ms                          | no — USB controller              |
-| `write_direct`, USB 2.0    | ~120–150 ms                        | no — USB controller              |
+| Stage                                | Time, NVMe source → USB 3.0 target | CPU-bound?                       |
+| ------------------------------------ | ---------------------------------- | -------------------------------- |
+| `read_full_best_effort`, raw         | <1 ms                              | no — disk read                   |
+| `read_full_best_effort`, gzip / zstd | ~2–5 ms                            | modestly                         |
+| `read_full_best_effort`, xz          | ~15–40 ms                          | **yes, comparable to the write** |
+| `read_full_best_effort`, bzip2       | ~30–80 ms                          | **yes, typically exceeds it**    |
+| `write_direct`, USB 3.0              | ~30–50 ms                          | no — USB controller              |
+| `write_direct`, USB 2.0              | ~120–150 ms                        | no — USB controller              |
 
 Raw images have no meaningful read cost, so they stay serial and see no
 change. That is why dispatch is on `comp.is_compressed()` and not on a
