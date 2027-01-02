@@ -92,7 +92,7 @@
 //! Everything fallible returns [`Result<T>`](Result), whose error is
 //! [`Error`]. It implements [`std::error::Error`], so it can be a
 //! `#[source]` in a caller's own error enum, boxed as `dyn Error`, or
-//! converted with `crate::error::Error::new`. `Display` shows the phase
+//! converted with `anyhow::Error::new`. `Display` shows the phase
 //! context and `{:#}` prints the full chain.
 //!
 //! Before showing a failure to anyone, check [`Error::device_state`]:
