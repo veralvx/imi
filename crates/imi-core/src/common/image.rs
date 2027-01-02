@@ -111,7 +111,7 @@ pub(crate) fn detect_compression(path: &Path) -> Result<Compression> {
               n <= buf.len() - filled per the Read contract, so filled + n \
               cannot overflow buf.len(), let alone usize"
 )]
-fn read_full_best_effort<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn read_full_best_effort<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
         match r.read(&mut buf[filled..]) {

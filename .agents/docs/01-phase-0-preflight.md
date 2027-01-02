@@ -28,6 +28,7 @@ testable_ in `AGENTS.md`).
 | image and target are the same path     | `ensure_distinct_paths`        |
 | device below the head+tail wipe floor  | `ensure_device_large_enough`   |
 | raw image larger than the device       | `ensure_image_fits`            |
+| image decodes to at least one byte     | `ensure_image_has_data`        |
 | target is a block device               | `ensure_block_device`          |
 | image is a regular file                | `ensure_image_is_regular_file` |
 | target is physical or a loop device    | `ensure_physical_or_loop`      |
@@ -216,6 +217,25 @@ know the decompressed size. We rely on `ENOSPC` handling in Phase 4
 instead. If the image is raw, we compare its `len()` against
 `BLKGETSIZE64` and fail fast.
 
+### 7b. The image holds data
+
+`ensure_image_has_data` opens the image through `ImageReader`, the
+reader Phase 4 will use, and reads one decoded byte. An image with none
+is refused.
+
+An empty image used to pass every other check. Phase 3 wiped both ends
+of the device, Phase 4 wrote nothing, Phase 5b compared nothing, and the
+run ended in `SUCCESS` with exit 0, so a failed download became a blank
+stick that the tool called good. A compressed stream that decodes to
+nothing (`printf '' | gzip`) is the same case, and its file size is not
+zero, which is why the check reads rather than `stat`s.
+
+The read also moves a failure before the wipe: a stream whose header is
+corrupt now fails here, where it used to fail in Phase 4 with the guard
+armed and both ends of the device already zeroed. Corruption further
+into the stream is still found only in Phase 4 or 5b; Phase 0 decodes
+one byte, not the image.
+
 ### 8. Device size query (`BLKGETSIZE64`)
 
 ```rust
@@ -325,4 +345,13 @@ sudo ./target/release/imi -i /tmp/img.iso -d /dev/sda1
 
 # Ought to fail at image-on-target check (image on the disk being flashed).
 sudo ./target/release/imi -i /mnt/sdb/img.iso -d /dev/sdb
+
+# Ought to fail at the data check, with the device untouched. Run
+# 2027-01-02 against a loop device over a file of 0xAA bytes: an empty
+# raw file and `printf '' | gzip` both exit 1 with "holds data: ... no
+# data", and the backing file is still all 0xAA; non-empty raw and gzip
+# images still flash byte-exactly. Encoded for all five formats as
+# `an_empty_image_is_refused_before_the_wipe` in the phase_pipeline suite.
+: > /tmp/empty.img
+sudo ./target/release/imi -i /tmp/empty.img -d /dev/loop0 --yes --skip-cooldown
 ```

@@ -61,6 +61,7 @@
               crate has no cfg(test) module by design"
 )]
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -69,12 +70,8 @@ use std::sync::atomic::AtomicBool;
 // integration-test target links every one of the package's
 // dependencies. This test names only `imi_core`, so acknowledge the
 // rest. The list must mirror `crates/imi-core/Cargo.toml`.
-use bzip2 as _;
-use flate2 as _;
 use libc as _;
 use nix as _;
-use xz2 as _;
-use zstd as _;
 
 /// Backing-file size: above the `2 * WIPE_REGION` floor, small enough
 /// to flash in well under a second.
@@ -917,4 +914,50 @@ fn phase_1_disables_swap_on_the_target() {
 
     outcome.expect("phase 1 must disable swap, not refuse");
     assert!(!still_on, "Phase 1 must have called swapoff on the target");
+}
+
+/// An image with no data is refused in Phase 0, before anything is
+/// written — in every format.
+///
+/// It used to pass every check: Phase 3 wiped both ends of the disk,
+/// Phase 4 wrote nothing, Phase 5b verified nothing, and the run
+/// reported success. A failed download then leaves a blank stick that
+/// the tool says is good. A compressed stream that decodes to nothing
+/// is the same case, and the size of the file cannot show it, so the
+/// refusal must come from reading the decoded stream.
+#[test]
+#[ignore = "requires root and a free loop device"]
+fn an_empty_image_is_refused_before_the_wipe() {
+    let gzip = {
+        let enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.finish().expect("gzip of nothing")
+    };
+    let xz = xz2::write::XzEncoder::new(Vec::new(), 6).finish().expect("xz of nothing");
+    let bzip2 = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default())
+        .finish()
+        .expect("bzip2 of nothing");
+    let zstd = zstd::encode_all(&[][..], 0).expect("zstd of nothing");
+    let cases: [(&str, Vec<u8>); 5] =
+        [("raw", Vec::new()), ("gzip", gzip), ("xz", xz), ("bzip2", bzip2), ("zstd", zstd)];
+
+    for (format, body) in cases {
+        let dev = Loop::attach(&format!("empty-{format}"), 0xA5);
+        let image = std::env::temp_dir()
+            .join(format!("imi-phase-img-empty-{format}-{}", std::process::id()));
+        std::fs::File::create(&image)
+            .and_then(|mut f| f.write_all(&body))
+            .expect("write the empty image");
+
+        let result = imi_core::run(&config_for(&image, &dev.node));
+        let backing = dev.read_backing();
+        let _rm = std::fs::remove_file(&image);
+
+        let err = result.expect_err(&format!("an empty {format} image must be refused"));
+        let text = format!("{err:#}");
+        assert!(text.contains("holds data"), "{format}: refused by the data check: {text}");
+        assert!(text.contains("no data"), "{format}: the refusal names the cause: {text}");
+        assert_eq!(err.kind(), imi_core::ErrorKind::Refused, "{format}: {text}");
+        assert_eq!(err.device_state(), imi_core::DeviceState::Untouched, "{format}: {text}");
+        assert!(backing.iter().all(|&b| b == 0xA5), "{format}: the device was written");
+    }
 }

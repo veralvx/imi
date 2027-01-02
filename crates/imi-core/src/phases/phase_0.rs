@@ -21,6 +21,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
+use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -103,6 +104,14 @@ fn run_inner<E: Events + ?Sized>(config: &Config, events: &mut E) -> Result<Targ
             .with_context(|| format!("stat {}", img_canon.display()))?;
         Some(meta.len())
     };
+
+    // Read, not stat: a compressed stream that decodes to nothing has a
+    // non-zero file size. `ensure_image_has_data` has the reasoning.
+    let mut reader = image::ImageReader::open(&img_canon, comp)
+        .with_context(|| format!("open {} to check that it holds data", img_canon.display()))?;
+    ensure_image_has_data(&mut reader, comp)
+        .with_context(|| format!("checking that {} holds data", img_canon.display()))?;
+    drop(reader);
 
     let (dev_size, dev_read_only) = query_dev_geometry_readonly(&dev_canon)
         .with_context(|| format!("query size/RO state of {}", dev_canon.display()))?;
@@ -267,6 +276,45 @@ fn ensure_device_large_enough(dev_size: u64) -> Result<()> {
             "device is too small ({dev_size} bytes) for a head+tail signature \
              wipe (minimum {} bytes); refusing before any destructive step.",
             2 * WIPE_REGION
+        );
+    }
+    Ok(())
+}
+
+/// Refuse an image that holds no data, by reading the first byte of
+/// the decoded stream.
+///
+/// An empty image used to pass every check: Phase 3 wiped both ends of
+/// the device, Phase 4 wrote nothing, Phase 5b compared nothing, and the
+/// run reported SUCCESS. A failed download became a blank stick that
+/// the tool called good. A compressed stream that decodes to nothing is
+/// the same case, and the file's size cannot show it, so the test is a
+/// read rather than a `stat`.
+///
+/// The read also moves one failure earlier: a stream whose header is
+/// corrupt is refused here, before the wipe, where it used to surface
+/// in Phase 4 with the device already wiped.
+///
+/// Generic over `Read` so the decision is testable without a file.
+///
+/// # Errors
+///
+/// Returns an error when the stream ends before its first byte, or when
+/// reading that byte fails.
+fn ensure_image_has_data<R: Read>(reader: &mut R, comp: image::Compression) -> Result<()> {
+    let mut first = [0_u8; 1];
+    let got = image::read_full_best_effort(reader, &mut first)
+        .with_context(|| format!("decoding the start of the {comp} image"))?;
+    if got == 0 {
+        if comp.is_compressed() {
+            bail!(
+                "the {comp} image decodes to no data: there is nothing to flash. \
+                 Refusing before anything is written."
+            );
+        }
+        bail!(
+            "the image is empty (0 bytes), so it has no data to flash. \
+             Refusing before anything is written."
         );
     }
     Ok(())
@@ -621,9 +669,10 @@ mod tests {
 
     use super::{
         Config, WIPE_REGION, confirm_destruction, ensure_block_device, ensure_device_large_enough,
-        ensure_distinct_paths, ensure_image_fits, ensure_image_is_regular_file,
-        ensure_physical_or_loop, file_type_name, is_same_file,
+        ensure_distinct_paths, ensure_image_fits, ensure_image_has_data,
+        ensure_image_is_regular_file, ensure_physical_or_loop, file_type_name, is_same_file,
     };
+    use crate::common::image::{Compression, ImageReader, detect_compression};
     // Re-exported through the parent's own file-level imports.
     use super::{PhaseOutcome, UiPhase};
 
@@ -680,6 +729,102 @@ mod tests {
         let err = super::run(&config, &mut crate::common::testing::Recorder::default())
             .expect_err("a contradictory config must be refused, not quietly accepted");
         assert!(err.to_string().contains("--skip-cooldown"), "{err}");
+    }
+
+    /// The data check in both directions, on the decision alone.
+    ///
+    /// An empty stream is refused, with wording that says whether the
+    /// file is empty or decodes to nothing. One byte is enough to pass,
+    /// an `EINTR` is retried rather than taken for the end, and any other
+    /// read error is refused rather than taken for data.
+    #[test]
+    fn data_check_refuses_an_empty_stream_and_accepts_one_byte() {
+        /// Interrupted once, then one byte.
+        struct Eintr(bool);
+        impl std::io::Read for Eintr {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    buf.fill(7);
+                    Ok(buf.len())
+                } else {
+                    Err(std::io::ErrorKind::Interrupted.into())
+                }
+            }
+        }
+        /// Fails every read.
+        struct Broken;
+        impl std::io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("corrupt stream"))
+            }
+        }
+        let empty = ensure_image_has_data(&mut &[][..], Compression::Raw).unwrap_err();
+        assert!(format!("{empty:#}").contains("empty (0 bytes)"), "{empty:#}");
+        let decoded = ensure_image_has_data(&mut &[][..], Compression::Xz).unwrap_err();
+        assert!(format!("{decoded:#}").contains("xz image decodes to no data"), "{decoded:#}");
+
+        ensure_image_has_data(&mut &[0_u8][..], Compression::Raw).unwrap();
+        ensure_image_has_data(&mut &[0_u8][..], Compression::Gzip).unwrap();
+
+        ensure_image_has_data(&mut Eintr(false), Compression::Raw).unwrap();
+
+        let broken = ensure_image_has_data(&mut Broken, Compression::Zstd).unwrap_err();
+        let text = format!("{broken:#}");
+        assert!(text.contains("decoding the start of the zstd image"), "{text}");
+        assert!(text.contains("corrupt stream"), "{text}");
+    }
+
+    /// The data check through the real readers, one file per format.
+    ///
+    /// What Phase 0 does with a file: detect, open, read one byte. An
+    /// empty stream of every format is refused, a one-byte stream of
+    /// every format passes, and a gzip whose header is corrupt is refused
+    /// here rather than after the wipe.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "the decoders are C libraries; Miri cannot execute foreign functions"
+    )]
+    fn data_check_reads_every_format_through_its_decoder() {
+        use std::io::Write as _;
+
+        let encode = |data: &[u8]| -> [(&str, Vec<u8>); 5] {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            gz.write_all(data).unwrap();
+            let mut xz = xz2::write::XzEncoder::new(Vec::new(), 6);
+            xz.write_all(data).unwrap();
+            let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+            bz.write_all(data).unwrap();
+            [
+                ("raw", data.to_vec()),
+                ("gzip", gz.finish().unwrap()),
+                ("xz", xz.finish().unwrap()),
+                ("bzip2", bz.finish().unwrap()),
+                ("zstd", zstd::encode_all(data, 0).unwrap()),
+            ]
+        };
+        let check = |tag: &str, body: &[u8]| {
+            let p = TempPath::new(tag);
+            std::fs::write(&p, body).unwrap();
+            let comp = detect_compression(&p).unwrap();
+            let mut reader = ImageReader::open(&p, comp).unwrap();
+            (comp, ensure_image_has_data(&mut reader, comp))
+        };
+
+        for (format, body) in encode(b"") {
+            let (comp, got) = check(&format!("empty-{format}"), &body);
+            assert_eq!(comp.label(), format, "the fixture is the format it names");
+            let err = got.expect_err(&format!("an empty {format} image must be refused"));
+            assert!(format!("{err:#}").contains("no data"), "{format}: {err:#}");
+        }
+        for (format, body) in encode(b"x") {
+            let (_, got) = check(&format!("byte-{format}"), &body);
+            got.unwrap_or_else(|e| panic!("a one-byte {format} image must pass: {e:#}"));
+        }
+        let (comp, got) = check("bad-gzip", b"\x1f\x8b\x08\x00garbage, not deflate");
+        assert_eq!(comp, Compression::Gzip);
+        let err = got.expect_err("a corrupt gzip must be refused before the wipe");
+        assert!(format!("{err:#}").contains("decoding the start of the gzip image"), "{err:#}");
     }
 
     /// Regular files pass — the overwhelmingly common case.
