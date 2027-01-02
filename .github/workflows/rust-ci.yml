@@ -1,4 +1,4 @@
-name: Rust CI (check, test, clippy, fmt, docs, miri)
+name: Rust CI (check, test, root tests, clippy, fmt, docs, miri)
 
 on:
   push:
@@ -67,6 +67,41 @@ jobs:
 
       - name: Cargo test
         run: cargo test --workspace --all-targets --locked --verbose ${{ matrix.features }}
+
+  # The `#[ignore]`d suites: loop devices, mounts, swap, partitions and
+  # interrupts, which need root. `cargo test` above skips them, so without
+  # this job a change that breaks only what they cover passes CI.
+  root-tests:
+    name: Root-gated tests (${{ matrix.features }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features: ["--all-features"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: root-tests-${{ matrix.features }}
+
+      # Built as the runner user, so everything under target/ stays
+      # theirs and the cache can save it; the root run below reuses it.
+      - name: Build the test binaries
+        run: cargo test --workspace --locked ${{ matrix.features }} --no-run
+
+      # Serial for legible failures, not correctness (AGENTS.md, "On
+      # --test-threads=1"). sudo resets PATH, which would lose cargo.
+      - name: Run the root-gated tests
+        run: >-
+          sudo --preserve-env=CARGO_HOME,RUSTUP_HOME,CARGO_TERM_COLOR,RUST_BACKTRACE
+          env "PATH=$PATH"
+          cargo test --workspace --locked ${{ matrix.features }}
+          -- --ignored --test-threads=1
 
   miri:
     name: Miri (${{ matrix.features }})

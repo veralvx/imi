@@ -65,9 +65,12 @@ just checks
 
 That runs nine recipes in order: `cargo check`, the test suite, Miri,
 `cargo clippy -D warnings`, `cargo fmt --check`, a docs build with
-warnings denied, `dprint check`, `cog check`, and `cargo audit`. If
-`just checks` passes on your machine, your code likely passes on CI —
-the workflows under `.github/workflows/` run the same set.
+warnings denied, `dprint check`, `cog check`, and `cargo audit`. The
+test suite includes the root-gated loop-device tests, which `just test`
+runs under `sudo`. If `just checks` passes on your machine, your code
+likely passes on CI: the workflows under `.github/workflows/` run the
+same set, the root-gated tests in a job of their own
+(`rust-ci.yml`, "Root-gated tests").
 
 ## Creating a Pull Request
 
