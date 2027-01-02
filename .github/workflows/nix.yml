@@ -53,8 +53,9 @@ jobs:
         # flakes on, and the job's token for GitHub fetches
         uses: cachix/install-nix-action@v32
 
-      # nixfmt's verdict as `nix fmt` gives it: --ci formats, and fails if
-      # that changed a file, as the flake's `format` check fails
+      # deadnix's, nixf-diagnose's and nixfmt's verdict as `nix fmt` gives it:
+      # --ci fails on a finding, or if a fix or the format changed a file, as
+      # the flake's `format` check fails
       - name: nix fmt (check)
         run: nix fmt -- --ci
 

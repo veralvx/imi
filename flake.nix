@@ -4,8 +4,8 @@
 #
 #   nix develop          the shell: the toolchain, just, dprint, cog, git-cliff, cargo-audit...
 #   nix develop .#miri   nightly with Miri, for `just miri` (`cargo miri test`)
-#   nix fmt              nixfmt, through treefmt; `nix fmt -- --ci` formats, and fails if that
-#                        changed a file
+#   nix fmt              deadnix -L, nixf-diagnose and nixfmt, through treefmt; `nix fmt -- --ci`
+#                        lints and formats, and fails on a finding or if that changed a file
 #   nix flake check      clippy, rustfmt, rustdoc and the tests, the format (`nix fmt`'s
 #                        verdict), the overlay and both dev shells, offline in the sandbox; CI runs it on
 #                        x86_64 and aarch64 (.github/workflows/nix.yml)
@@ -81,16 +81,47 @@
             cargo = toolchain;
             rustc = toolchain;
           };
-          # `nix fmt`: the Nix. The Rust is rustfmt's (`just fmt`), the Markdown and TOML dprint's.
+          # `nix fmt`: the Nix, linted and formatted. The Rust is rustfmt's (`just fmt`), the
+          # Markdown and TOML dprint's. The linters fix what they can, in place; what they cannot
+          # fails the run. In order, as a fix can leave what nixfmt would format: deadnix removes
+          # dead bindings, nixf-diagnose reports nixf's semantic findings, then nixfmt formats.
+          # Unused names in a lambda's attrset pattern are both linters' exception (deadnix -L):
+          # a `{ pkgs, lib, ... }:` is a signature its caller fills, not a binding to delete.
           formatter = pkgs.treefmt.withConfig {
             settings = {
               on-unmatched = "info";
-              formatter.nixfmt = {
-                command = "nixfmt";
-                includes = [ "*.nix" ];
+              formatter = {
+                deadnix = {
+                  command = "deadnix";
+                  options = [
+                    "--no-lambda-pattern-names"
+                    "--edit"
+                  ];
+                  includes = [ "*.nix" ];
+                  priority = 1;
+                };
+                nixf-diagnose = {
+                  command = "nixf-diagnose";
+                  options = [
+                    "--auto-fix"
+                    "--ignore=sema-unused-def-lambda-noarg-formal"
+                    "--ignore=sema-unused-def-lambda-witharg-formal"
+                  ];
+                  includes = [ "*.nix" ];
+                  priority = 2;
+                };
+                nixfmt = {
+                  command = "nixfmt";
+                  includes = [ "*.nix" ];
+                  priority = 3;
+                };
               };
             };
-            runtimeInputs = [ pkgs.nixfmt ];
+            runtimeInputs = [
+              pkgs.deadnix
+              pkgs.nixf-diagnose
+              pkgs.nixfmt
+            ];
           };
           common = {
             inherit version src;
@@ -177,6 +208,8 @@
                 pkgs.cargo-audit
                 pkgs.cargo-dist
                 pkgs.cargo-mutants
+                pkgs.deadnix
+                pkgs.nixf-diagnose
                 pkgs.nixfmt
                 pkgs.valgrind
                 # what the root-gated loop-device suites shell out to build their fixtures:
