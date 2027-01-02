@@ -23,6 +23,12 @@ clap.workspace = true
 ctrlc.workspace = true
 dialoguer.workspace = true
 indicatif.workspace = true
+# `poll`, so the confirmation prompt can notice Ctrl+C while it waits.
+nix = { workspace = true, features = ["poll"] }
+
+[dev-dependencies]
+# `openpty`, for the test that presses Ctrl+C at the confirmation prompt.
+nix = { workspace = true, features = ["term"] }
 
 [lints]
 workspace = true

@@ -36,12 +36,12 @@ use std::process::Command;
 use std::time::Duration;
 
 // This test drives the pipeline through `CARGO_BIN_EXE_imi` as a black
-// box, so it names none of the `imi` package's dependencies. They are
-// still linked into the test target, and `unused_crate_dependencies` is
-// evaluated per compilation unit, so acknowledge them here rather than
-// weakening the lint. This list must mirror `crates/imi/Cargo.toml`:
-// the decompressors and `nix`/`libc`/`indicatif` are `imi-core`'s
-// dependencies, not this package's.
+// box, so it names almost none of the `imi` package's dependencies (only
+// `nix`, for the pseudo-terminal). They are still linked into the test
+// target, and `unused_crate_dependencies` is evaluated per compilation
+// unit, so acknowledge them here rather than weakening the lint. This
+// list must mirror `crates/imi/Cargo.toml`: the decompressors and `libc`
+// are `imi-core`'s dependencies, not this package's.
 use anyhow as _;
 use clap as _;
 use ctrlc as _;
@@ -709,4 +709,103 @@ fn the_operator_is_told_when_a_mount_is_taken_away() {
         out.contains(&format!(" -> unmounting {}", mnt.display())),
         "the operator must be told which mount was removed, and how it renders:\n{out}"
     );
+}
+
+/// Collect what the terminal shows until `until`, or until the
+/// prompt has appeared.
+fn drain(rx: &std::sync::mpsc::Receiver<Vec<u8>>, seen: &mut Vec<u8>, until: std::time::Instant) {
+    while let Ok(chunk) =
+        rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
+    {
+        seen.extend(chunk);
+        if String::from_utf8_lossy(seen).contains("Type 'yes'") {
+            break;
+        }
+    }
+}
+
+/// Ctrl+C at the "Type 'yes'" prompt ends the run, with the device
+/// untouched.
+///
+/// The prompt used to block in `read_line`: the signal handler only
+/// sets a flag, nothing read it while the prompt waited, and Ctrl+C
+/// printed `^C` and changed nothing until Enter was pressed. This is the
+/// moment an operator is most likely to want out.
+///
+/// The prompt reads `/dev/tty`, so the child needs a controlling
+/// terminal: a pseudo-terminal, made its controlling terminal by
+/// `setsid --ctty`. Writing `0x03` to the master is what pressing Ctrl+C
+/// does: the line discipline sends SIGINT to the foreground process
+/// group, which is the child.
+#[test]
+#[ignore = "requires root, a free loop device and setsid"]
+fn ctrl_c_at_the_confirmation_prompt_ends_the_run() {
+    use std::io::{Read as _, Write as _};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    let lo = Loop::attach("prompt-ctrl-c", 0x6B);
+    let img = TempImage::write("prompt-ctrl-c", &vec![0x42; 64 * 1024]);
+    let pty = nix::pty::openpty(None, None).expect("openpty");
+    let slave = || Stdio::from(pty.slave.try_clone().expect("dup the pty slave"));
+
+    let spawned = Command::new("setsid")
+        .arg("--ctty")
+        .arg(env!("CARGO_BIN_EXE_imi"))
+        .arg("-i")
+        .arg(&img)
+        .args(["-d", &lo.node, "--skip-cooldown"])
+        .stdin(slave())
+        .stdout(slave())
+        .stderr(slave())
+        .spawn();
+    let Ok(mut child) = spawned else {
+        missing_tooling("setsid", "Ctrl+C at the confirmation prompt");
+    };
+    drop(pty.slave);
+
+    // The master blocks on read; a thread turns it into a channel.
+    let mut master = std::fs::File::from(pty.master);
+    let mut reader = master.try_clone().expect("dup the pty master");
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0_u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 || tx.send(buf.get(..n).unwrap_or_default().to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut seen = Vec::new();
+    drain(&rx, &mut seen, Instant::now() + Duration::from_secs(20));
+    let prompted = String::from_utf8_lossy(&seen).contains("Type 'yes'");
+
+    master.write_all(b"\x03").expect("press Ctrl+C");
+    let pressed = Instant::now();
+    let mut status = None;
+    while pressed.elapsed() < Duration::from_secs(5) {
+        if let Some(s) = child.try_wait().expect("poll the child") {
+            status = Some(s);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let waited = pressed.elapsed();
+    if status.is_none() {
+        drop(child.kill());
+        drop(child.wait());
+    }
+    drain(&rx, &mut seen, Instant::now() + Duration::from_millis(500));
+    let text = String::from_utf8_lossy(&seen).into_owned();
+
+    assert!(prompted, "the prompt must appear; the terminal showed:\n{text}");
+    let status = status.unwrap_or_else(|| {
+        panic!("still waiting 5 s after Ctrl+C at the prompt; the terminal showed:\n{text}")
+    });
+    assert_eq!(status.code(), Some(1), "a cancelled run exits 1:\n{text}");
+    assert!(waited < Duration::from_secs(2), "ended {waited:?} after Ctrl+C:\n{text}");
+    assert!(!text.contains("SUCCESS"), "{text}");
+    assert!(!text.contains("FATAL"), "nothing was armed, so no notice is owed:\n{text}");
+    assert!(lo.read_backing().iter().all(|&b| b == 0x6B), "the device was written");
 }

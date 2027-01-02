@@ -75,8 +75,12 @@ fn main() {
         // implements `std::error::Error + Send + Sync + 'static`. That
         // interop is the reason the library returns its own type rather
         // than `anyhow::Error`, which cannot implement `Error` at all.
-        imi_core::run_with(&args.to_config(dev.clone()), &cancel, &mut ui::Cli::new(dev))
-            .map_err(anyhow::Error::new)
+        imi_core::run_with(
+            &args.to_config(dev.clone()),
+            &cancel,
+            &mut ui::Cli::new(dev, Arc::clone(&cancel)),
+        )
+        .map_err(anyhow::Error::new)
     });
 
     let code = match outcome {

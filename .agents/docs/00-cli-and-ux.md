@@ -299,6 +299,24 @@ Stating this precisely matters more here than elsewhere: a reader
 auditing the gate should not come away thinking it is tighter than it
 is.
 
+The prompt does not block in `read_line`. It `poll`s `/dev/tty` in
+200 ms slices (`PROMPT_SLICE_MS`) and checks the cancel flag between
+them (`ui::await_answer`), so Ctrl+C at the prompt ends the run within
+one slice: `error: aborted by user`, exit 1, device untouched. A
+blocking read used to leave Ctrl+C doing nothing until Enter was
+pressed, because the signal handler only sets the flag and nothing read
+it while the prompt waited. A Ctrl+C that lands together with a typed
+`yes` still refuses. In canonical mode the tty reports readable only
+once a whole line is typed, so the read after the wait never blocks.
+
+Checked 2027-01-02 against a loop device, in a pseudo-terminal: `no`
+exits 1 with the device untouched, `yes` flashes byte-exactly, and
+Ctrl+C at the prompt exits 1 after 0.20 s with the device untouched.
+The last is encoded as the root-gated
+`ctrl_c_at_the_confirmation_prompt_ends_the_run` in `loop_pipeline`,
+which makes a pseudo-terminal the child's controlling terminal with
+`setsid --ctty` and writes `0x03` to the master.
+
 ## Interrupting a run
 
 Ctrl+C (or `SIGTERM`) sets a flag; it does not end the process. Every

@@ -262,6 +262,7 @@ dependencies = [
  "dialoguer",
  "imi-core",
  "indicatif",
+ "nix",
 ]
 
 [[package]]

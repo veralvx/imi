@@ -3,6 +3,8 @@
 //! The handler only flips a shared flag; it never exits. Every phase's
 //! loops poll that flag and return `Err`, so the process leaves through
 //! a normal unwind and the guard's `Drop` still prints its FATAL notice.
+//! The confirmation prompt polls it too, which is why it waits in short
+//! slices rather than in a blocking read (`ui::await_answer`).
 //! During the destructive window the pipeline holds an `ArmedSession`;
 //! dropping one drops the `ArmedGuard` inside it, then the `FlashGuard`
 //! inside that, whose `Drop` is where the notice lives.

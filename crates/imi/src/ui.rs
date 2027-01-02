@@ -9,10 +9,18 @@
 //! The confirmation deliberately reads from `/dev/tty` rather than
 //! stdin, so a piped invocation cannot answer it by accident, and writes
 //! the prompt there too, so a redirected stdout cannot hide it.
+//!
+//! It also waits in short slices rather than blocking in `read_line`,
+//! checking the cancel flag between them: the signal handler only sets
+//! that flag (it never exits), so a blocking read left Ctrl+C at the
+//! prompt doing nothing until Enter was pressed.
 
 use std::fs::OpenOptions;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{self, BufRead as _, BufReader, Write as _};
+use std::os::fd::AsFd as _;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use imi_core::{Events, Phase, PhaseOutcome, Summary};
 
@@ -37,13 +45,66 @@ pub(crate) struct Cli {
     bar: Option<indicatif::ProgressBar>,
     /// Whether the bar's timer has been reset for this phase yet.
     bar_started: bool,
+    /// The flag the signal handler sets, which the prompt watches.
+    cancel: Arc<AtomicBool>,
 }
 
 impl Cli {
-    /// A front end for the device named on the command line.
-    pub(crate) fn new(device: std::path::PathBuf) -> Self {
-        Self { device, bar: None, bar_started: false }
+    /// A front end for the device named on the command line, whose
+    /// prompt gives up when `cancel` is set.
+    pub(crate) fn new(device: std::path::PathBuf, cancel: Arc<AtomicBool>) -> Self {
+        Self { device, bar: None, bar_started: false, cancel }
     }
+}
+
+/// How long the prompt waits for input before looking at the cancel
+/// flag again, in milliseconds. Ctrl+C at the prompt takes effect
+/// within this long, and the check costs nothing to repeat.
+const PROMPT_SLICE_MS: u16 = 200;
+
+/// Wait until an answer can be read, or until the run is cancelled.
+///
+/// `ready` waits for at most one slice and reports whether input
+/// arrived. The flag is checked before every slice, so a cancel that
+/// lands while waiting ends the wait at the next slice; an interrupted
+/// wait (`EINTR`, which Ctrl+C itself can cause) is simply repeated.
+/// Returns whether to go on and read the answer: `false` on cancel and
+/// on any other error, which refuses, as every failure here does.
+///
+/// Extracted so the loop is testable without a terminal: a version that
+/// ignored the flag, or gave up on `EINTR`, is exactly the defect this
+/// replaced, and neither shows without a test driving it.
+fn await_answer(cancel: &AtomicBool, mut ready: impl FnMut() -> io::Result<bool>) -> bool {
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return false;
+        }
+        match ready() {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Wait up to `ms` milliseconds for `fd` to become readable.
+///
+/// One slice of the prompt's wait. Separate from [`await_answer`], whose
+/// tests pass it a closure, so that the readiness test itself can be
+/// checked against a real descriptor: reading "ready" the wrong way
+/// round would either never read the answer or read before it exists.
+fn readable_within(fd: std::os::fd::BorrowedFd<'_>, ms: u16) -> io::Result<bool> {
+    let mut fds = [nix::poll::PollFd::new(fd, nix::poll::PollFlags::POLLIN)];
+    nix::poll::poll(&mut fds, ms).map(|n| n > 0).map_err(io::Error::from)
+}
+
+/// Whether the prompt proceeds, once an answer has been read.
+///
+/// A cancel that lands with the answer still refuses: Ctrl+C is the
+/// operator's last word, whatever was typed before it.
+fn answer_approves(cancelled: bool, input: &str) -> bool {
+    !cancelled && response_approves(input)
 }
 
 /// Whether a phase draws the verify bar rather than the flash bar.
@@ -187,7 +248,7 @@ impl Events for Cli {
                 // previous value: "10s" -> " 9s" would otherwise
                 // leave a stray 's'.
                 print!("\rCooldown and FTL sync... ({remaining}s)   ");
-                drop(std::io::Write::flush(&mut std::io::stdout()));
+                drop(io::stdout().flush());
             }
         }
     }
@@ -260,11 +321,21 @@ impl Events for Cli {
         // failed flush at worst delays the prompt appearing.
         drop(tty.flush());
 
+        // In canonical mode, which a terminal prompt is in, the tty
+        // reports readable only once a whole line has been typed, so the
+        // read below does not block once this returns true.
+        let answered = await_answer(&self.cancel, || readable_within(tty.as_fd(), PROMPT_SLICE_MS));
+        if !answered {
+            // End the line the `^C` was echoed on.
+            drop(writeln!(tty));
+            return false;
+        }
+
         let mut input = String::new();
         if BufReader::new(tty).read_line(&mut input).is_err() {
             return false;
         }
-        response_approves(&input)
+        answer_approves(self.cancel.load(Ordering::SeqCst), &input)
     }
 
     fn finished(&mut self, device: &Path) {
@@ -276,6 +347,71 @@ impl Events for Cli {
 mod tests {
     use super::human_size;
     use imi_core::{Phase, PhaseOutcome};
+
+    /// One slice reports input exactly when there is some to read.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not implement poll(2)")]
+    fn a_slice_is_ready_only_once_input_arrives() {
+        use std::io::Write as _;
+        use std::os::fd::AsFd as _;
+
+        let (mut writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(!super::readable_within(reader.as_fd(), 0).unwrap(), "nothing typed yet");
+        writer.write_all(b"yes\n").unwrap();
+        assert!(super::readable_within(reader.as_fd(), 0).unwrap(), "an answer is waiting");
+    }
+
+    /// Only an approving answer with no cancel behind it proceeds.
+    #[test]
+    fn a_cancel_overrides_the_typed_answer() {
+        assert!(super::answer_approves(false, "yes\n"));
+        assert!(!super::answer_approves(true, "yes\n"), "Ctrl+C after typing yes must refuse");
+        assert!(!super::answer_approves(false, "no\n"));
+        assert!(!super::answer_approves(true, "no\n"));
+    }
+
+    /// The prompt's wait ends on cancel, goes on through `EINTR`, and
+    /// reads once input is ready.
+    #[test]
+    fn the_prompt_stops_waiting_when_cancelled() {
+        use std::io;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Cancelled before the wait starts: nothing is waited for.
+        let mut waits = 0;
+        assert!(!super::await_answer(&AtomicBool::new(true), || {
+            waits += 1;
+            Ok(true)
+        }));
+        assert_eq!(waits, 0, "a cancelled run must not go on to read an answer");
+
+        // Cancelled while waiting: the next slice notices. An `EINTR`
+        // along the way (what Ctrl+C itself delivers) is not the end.
+        let cancel = AtomicBool::new(false);
+        let mut slices = 0;
+        assert!(!super::await_answer(&cancel, || {
+            slices += 1;
+            match slices {
+                1 => Err(io::ErrorKind::Interrupted.into()),
+                2 => Ok(false),
+                _ => {
+                    cancel.store(true, Ordering::SeqCst);
+                    Ok(false)
+                }
+            }
+        }));
+        assert_eq!(slices, 3, "stopped at the slice after the flag was set");
+
+        // Input arrives: go on and read it.
+        let mut looks = 0;
+        assert!(super::await_answer(&AtomicBool::new(false), || {
+            looks += 1;
+            Ok(looks == 2)
+        }));
+
+        // Any other error refuses, as every failure at the prompt does.
+        assert!(!super::await_answer(&AtomicBool::new(false), || Err(io::Error::other("EIO"))));
+    }
 
     /// Only the verify phase draws the verify bar.
     ///
