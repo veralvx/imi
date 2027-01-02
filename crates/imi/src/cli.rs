@@ -30,10 +30,12 @@ pub(crate) struct Cli {
     /// Target block device, e.g. /dev/sdc. Must be a whole disk, not a partition.
     /// Omit to pick interactively: candidate devices are listed (path,
     /// size, model; removable first) for arrow-key selection. Only whole
-    /// disks with media, no block-layer holders, and no mounts outside
-    /// /media, /run/media, /var/run/media are offered, so the system
-    /// disk never appears. Esc aborts; without a terminal the candidates
-    /// are printed and the run refuses. Nothing is ever auto-selected.
+    /// disks with media, no block-layer holders on the disk or its
+    /// partitions, and no mounts outside /media, /run/media,
+    /// /var/run/media are offered, so no disk the system is mounted from,
+    /// directly or through LVM, LUKS or MD, appears. Esc aborts; without
+    /// a terminal the candidates are printed and the run refuses.
+    /// Nothing is ever auto-selected.
     #[arg(short = 'd', long = "dev", value_name = "DEVICE")]
     pub(crate) dev: Option<PathBuf>,
 

@@ -1,6 +1,6 @@
 # 02 — Phase 1: Topology Audit, Swap Disable, Unmounting
 
-**Source:** `crates/imi-core/src/common/mount.rs`, `crates/imi-core/src/common/sysfs.rs::holders_recursive`,
+**Source:** `crates/imi-core/src/common/mount.rs`, `crates/imi-core/src/common/sysfs.rs::disk_holders`,
 `crates/imi-core/src/phases/phase_1.rs::run`.
 
 **Purpose:** Bring the device into a state where the Phase 2 `O_EXCL`
@@ -26,9 +26,15 @@ spurious failures because the open had already failed silently.
 
 ## Step 1 — Stacked-volume rejection
 
-`mount::reject_active_stacked_volumes(disk_kname)` walks
+`mount::reject_active_stacked_volumes(disk_kname)` takes
+`sysfs::disk_holders(disk_kname)`, which walks
 `/sys/class/block/<disk>/holders/` and `/sys/class/block/<disk><N>/holders/`
-recursively. Each holder is inspected:
+recursively. The partitions matter: LUKS or LVM on `nvme0n1p2` is recorded
+under `nvme0n1p2/holders/`, and the disk's own `holders/` is empty. The
+device picker (`common/devices.rs`) calls the same function, so the picker
+and this phase cannot disagree about what is stacked. The picker once
+asked about the disk alone and listed LUKS- and LVM-rooted system disks.
+Each holder is inspected:
 
 ```rust
 let uuid = fs::read_to_string("/sys/class/block/<holder>/dm/uuid")?;

@@ -7,9 +7,9 @@
 //!
 //! # The filter is the pipeline's own policy, applied early
 //!
-//! A disk appears in the list only if the pipeline could actually
-//! proceed against it, and the exclusions reuse the pipeline's code
-//! rather than restating it:
+//! A disk appears in the list only if Phase 1's topology checks would
+//! accept it, and the exclusions reuse the pipeline's code rather than
+//! restating it:
 //!
 //! - **Virtual and optical devices** (`loop*`, `zram*`, `dm-*`, `md*`,
 //!   `ram*`, `sr*`, `fd*`, `nbd*`) are dropped by name. Flashing a loop
@@ -17,18 +17,23 @@
 //!   one to a human browsing for their USB stick is noise at best.
 //! - **Media-less readers** are dropped by `sysfs::size_bytes` returning
 //!   `None` for a zero size: an empty card reader cannot be flashed.
-//! - **Stacked disks** — anything with a block-layer holder — are
-//!   dropped via [`sysfs::holders_recursive`]. This is *stricter* than
+//! - **Stacked disks** — anything with a block-layer holder on the disk
+//!   or on any of its partitions — are dropped via
+//!   [`sysfs::disk_holders`], the lookup Phase 1's stacked-volume
+//!   refusal also uses. This is *stricter* than
 //!   Phase 1, which tolerates kpartx-synthetic mappings: a fresh stick
 //!   has no holders at all, so anything stacked is not the shape this
 //!   list exists to offer. The explicit `--dev` path keeps Phase 1's
 //!   more permissive judgement.
 //! - **Disks with a system mount** are dropped by running every mount
 //!   against [`mount::is_whitelisted`] — the same predicate Phase 1
-//!   enforces. This one exclusion is what keeps the root disk, a
-//!   LUKS-rooted disk (also caught as stacked), `/boot`, and mounted
+//!   enforces. This exclusion keeps the root disk, `/boot`, and mounted
 //!   data disks out of the list, while a stick auto-mounted under
-//!   `/run/media` stays in it, exactly as Phase 1 would rule.
+//!   `/run/media` stays in it, exactly as Phase 1 would rule. It does
+//!   not catch a LUKS- or LVM-rooted disk: `/` is then mounted from a
+//!   `dm-*` device, whose devt is not the disk's. The holder check
+//!   above is what drops that disk, which is why it must look under the
+//!   partitions, where such a holder is recorded.
 //!
 //! What the filter deliberately does **not** use is the `removable`
 //! attribute: `NVMe`-in-USB enclosures and virtio disks report `0` while
@@ -174,7 +179,8 @@ pub fn candidate_devices() -> Result<Vec<CandidateDevice>> {
 pub(crate) struct DiskProbes<'a> {
     /// Capacity in bytes; `None` skips (no medium, or no such device).
     pub(crate) size_bytes: &'a dyn Fn(&str) -> Option<u64>,
-    /// Recursive block-layer holders; non-empty or `Err` skips.
+    /// Block-layer holders of the disk and of each of its partitions,
+    /// transitively ([`sysfs::disk_holders`]); non-empty or `Err` skips.
     pub(crate) holders: &'a dyn Fn(&str) -> Result<std::collections::HashSet<String>>,
     /// The disk's devt set, for the mount check; `Err` skips.
     pub(crate) devts: &'a dyn Fn(&str) -> Result<mount::TargetDevts>,
@@ -189,7 +195,7 @@ impl DiskProbes<'_> {
     fn real() -> DiskProbes<'static> {
         DiskProbes {
             size_bytes: &sysfs::size_bytes,
-            holders: &sysfs::holders_recursive,
+            holders: &sysfs::disk_holders,
             devts: &mount::TargetDevts::from_disk,
             model: &sysfs::device_model,
             removable: &sysfs::removable,

@@ -179,7 +179,7 @@
                 "--skip=common::sysfs::tests::public_wrappers_match_a_direct_probe_of_the_real_sysfs"
                 "--skip=common::sysfs::tests::public_wrappers_resolve_against_the_real_sysfs"
                 "--skip=live_candidates_are_structurally_sound"
-                "--skip=no_candidate_carries_the_root_filesystem"
+                "--skip=no_candidate_is_a_disk_under_the_root_filesystem"
               ];
               meta = {
                 inherit (cargoPackage) description;

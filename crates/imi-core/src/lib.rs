@@ -153,9 +153,12 @@
 //! [`candidate_devices`] enumerates the disks an interactive consumer —
 //! the `imi` binary's picker, or a GUI — may safely *offer* as flash
 //! targets, as a list of [`CandidateDevice`] values (path, size, model,
-//! removable). The filter reuses the pipeline's own rules, so a listed
-//! disk is one the pipeline could actually proceed against; the system
-//! disk never appears. It is an offering, not a decision: nothing in
+//! removable). The filter reuses Phase 1's own mount rule and is
+//! stricter than Phase 1 about stacked volumes, so a listed disk is one
+//! Phase 1 would accept, and no disk the system is mounted from —
+//! directly or through LVM, LUKS or MD — is listed. A listed disk can
+//! still be refused later, as too small for the image or read-only.
+//! It is an offering, not a decision: nothing in
 //! this crate selects a device, and every candidate still passes
 //! through the full Phase 0–2 gauntlet after a human picks it.
 //!

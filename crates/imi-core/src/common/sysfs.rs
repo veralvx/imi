@@ -239,6 +239,33 @@ fn holders_recursive_in(root: &str, root_kname: &str) -> Result<HashSet<String>>
     Ok(out)
 }
 
+/// Every transitive holder of a whole disk **and of each of its
+/// partitions** — the question "is anything stacked on this disk?".
+///
+/// A holder is recorded under the device it claims: LUKS or LVM on
+/// `nvme0n1p2` appears in `nvme0n1p2/holders/`, never in
+/// `nvme0n1/holders/`, so asking [`holders_recursive`] about the disk
+/// alone reports an encrypted system disk as unstacked. The picker did
+/// exactly that. This is the one lookup both it and Phase 1's
+/// stacked-volume refusal use, so the two cannot disagree again.
+///
+/// # Errors
+///
+/// Returns an error if the disk's sysfs directory cannot be listed, or
+/// if any `holders/` directory exists but cannot be read.
+pub(crate) fn disk_holders(disk_kname: &str) -> Result<HashSet<String>> {
+    disk_holders_in(SYS_CLASS_BLOCK, disk_kname)
+}
+
+/// [`disk_holders`] against an arbitrary sysfs root.
+fn disk_holders_in(root: &str, disk_kname: &str) -> Result<HashSet<String>> {
+    let mut out = holders_recursive_in(root, disk_kname)?;
+    for part in partitions_of_in(root, disk_kname)? {
+        out.extend(holders_recursive_in(root, &part)?);
+    }
+    Ok(out)
+}
+
 /// DFS over `holders/` links, accumulating every transitive holder.
 fn walk_holders(root: &str, kname: &str, acc: &mut HashSet<String>) -> Result<()> {
     let dir = format!("{root}/{kname}/holders");
@@ -647,6 +674,35 @@ mod tests {
                 fs::read_to_string(base.join("dm").join("uuid")).ok().map(|u| u.trim().to_owned());
             assert_eq!(dm_uuid(k), expected_uuid, "{k}: dm_uuid must match the real file");
 
+            // `disk_holders` recurses, so the oracle checks what a direct
+            // read can establish independently: every direct holder of
+            // the disk and of each partition is reported, nothing that
+            // is not a block device is, and no holders at all means an
+            // empty answer. The last is the one that discriminates on a
+            // host where nothing holds anything.
+            let direct: HashSet<String> = std::iter::once(base.clone())
+                .chain(expected.iter().map(|p| base.join(p)))
+                .filter_map(|dir| fs::read_dir(dir.join("holders")).ok())
+                .flat_map(|rd| rd.map(|e| e.expect("a readable holders entry")))
+                .map(|e| e.file_name().to_str().expect("a UTF-8 holder name").to_owned())
+                .collect();
+            let held = disk_holders(k).expect("disk_holders must read the real root");
+            assert!(held.is_superset(&direct), "{k}: disk_holders must report every direct holder");
+            let mut sorted: Vec<&String> = held.iter().collect();
+            sorted.sort();
+            for h in sorted {
+                assert!(
+                    PathBuf::from(SYS_CLASS_BLOCK).join(h).exists(),
+                    "{k}: disk_holders reported {h:?}, which is not a block device"
+                );
+            }
+            if direct.is_empty() {
+                assert!(
+                    held.is_empty(),
+                    "{k}: no holders anywhere, yet disk_holders found {held:?}"
+                );
+            }
+
             probed += 1;
         }
 
@@ -1013,6 +1069,47 @@ mod tests {
         // A device with no holders/ directory yields an empty set rather
         // than an error — synthetic and removed devices lack it.
         assert!(holders_recursive_in(r, "sda").unwrap().is_empty());
+    }
+
+    /// A disk is stacked if anything holds it *or any of its partitions*.
+    ///
+    /// The shape of every encrypted or LVM system disk: the holder sits
+    /// under the partition (`nvme0n1p2/holders/dm-0`) and the disk's own
+    /// `holders/` is empty. The picker used to ask about the disk alone
+    /// and so listed such a disk, against its promise not to list the
+    /// disk the system runs from. Mirrors the kernel's double exposure of a
+    /// partition, at top level and under its disk, as `fake_sysfs` does.
+    #[test]
+    fn disk_holders_include_the_holders_of_its_partitions() {
+        let t = mini_tree(
+            "diskholders",
+            &[
+                ("nvme0n1/size", "1\n"),
+                ("nvme0n1/nvme0n1p1/partition", "1\n"),
+                ("nvme0n1p1/partition", "1\n"),
+                ("nvme0n1/nvme0n1p2/partition", "2\n"),
+                ("nvme0n1p2/partition", "2\n"),
+                // LVM on LUKS on the second partition.
+                ("nvme0n1p2/holders/dm-0", ""),
+                ("dm-0/holders/dm-1", ""),
+                ("sdb/holders/dm-5", ""),
+                ("sdc/size", "1\n"),
+            ],
+        );
+        let r = t.path();
+        assert!(
+            holders_recursive_in(r, "nvme0n1").unwrap().is_empty(),
+            "precondition: the disk's own holders/ is empty, as on a real host"
+        );
+        let want = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect::<HashSet<_>>();
+        assert_eq!(
+            disk_holders_in(r, "nvme0n1").unwrap(),
+            want(&["dm-0", "dm-1"]),
+            "a partition's holders, transitively, are the disk's"
+        );
+        assert_eq!(disk_holders_in(r, "sdb").unwrap(), want(&["dm-5"]), "a holder on the disk");
+        assert!(disk_holders_in(r, "sdc").unwrap().is_empty(), "an unstacked disk");
+        disk_holders_in(r, "sdz").unwrap_err();
     }
 
     /// dm UUID classification distinguishes LUKS from LVM from non-dm.

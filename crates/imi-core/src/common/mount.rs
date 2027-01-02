@@ -595,39 +595,34 @@ pub(crate) fn classify_dm_uuid(uuid: &str) -> DmHolderKind {
 /// Walks holders recursively so that a two-level stack (LVM-on-LUKS) is
 /// rejected the same way as a direct LUKS-on-disk.
 pub(crate) fn reject_active_stacked_volumes(disk_kname: &str) -> Result<()> {
-    let mut roots = vec![disk_kname.to_owned()];
-    roots.extend(sysfs::partitions_of(disk_kname)?);
-
-    for root in &roots {
-        // Sorted so the "first offender" named in the error is
-        // deterministic run-to-run (HashSet iteration order is not).
-        let mut holders: Vec<String> = sysfs::holders_recursive(root)?.into_iter().collect();
-        holders.sort();
-        for holder in &holders {
-            let Some(uuid) = sysfs::dm_uuid(holder) else {
-                // Non-DM holder. Name MD explicitly (the common case);
-                // everything else is an unclassifiable stacking driver
-                // (bcache, drbd, a future subsystem) — fail closed and
-                // tell the operator to detach it themselves.
-                if holder.starts_with("md") {
-                    bail!(
-                        "target disk '{disk_kname}' has an active MD raid holder ({holder}); aborting"
-                    );
-                }
+    // Sorted so the "first offender" named in the error is
+    // deterministic run-to-run (HashSet iteration order is not).
+    let mut holders: Vec<String> = sysfs::disk_holders(disk_kname)?.into_iter().collect();
+    holders.sort();
+    for holder in &holders {
+        let Some(uuid) = sysfs::dm_uuid(holder) else {
+            // Non-DM holder. Name MD explicitly (the common case);
+            // everything else is an unclassifiable stacking driver
+            // (bcache, drbd, a future subsystem) — fail closed and
+            // tell the operator to detach it themselves.
+            if holder.starts_with("md") {
                 bail!(
-                    "target disk '{disk_kname}' has an active block-layer holder '{holder}' \
-                     that imi cannot classify (bcache/drbd/other stacking driver?). \
-                     Detach it manually before flashing; refusing to guess."
-                );
-            };
-            let kind = classify_dm_uuid(&uuid);
-            if kind.is_live_data() {
-                bail!(
-                    "target disk '{disk_kname}' has an active {} holder ({holder}); \
-                     aborting to avoid destroying stacked storage",
-                    kind.label()
+                    "target disk '{disk_kname}' has an active MD raid holder ({holder}); aborting"
                 );
             }
+            bail!(
+                "target disk '{disk_kname}' has an active block-layer holder '{holder}' \
+                 that imi cannot classify (bcache/drbd/other stacking driver?). \
+                 Detach it manually before flashing; refusing to guess."
+            );
+        };
+        let kind = classify_dm_uuid(&uuid);
+        if kind.is_live_data() {
+            bail!(
+                "target disk '{disk_kname}' has an active {} holder ({holder}); \
+                 aborting to avoid destroying stacked storage",
+                kind.label()
+            );
         }
     }
     Ok(())

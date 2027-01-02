@@ -14,10 +14,14 @@
 // integration test that exercises one corner still links them all.
 use bzip2 as _;
 use flate2 as _;
-use libc as _;
 use nix as _;
 use xz2 as _;
 use zstd as _;
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+use std::path::Path;
 
 use imi_core::candidate_devices;
 
@@ -37,7 +41,7 @@ fn live_candidates_are_structurally_sound() {
             "virtual devices must never appear: {c:?}"
         );
         assert!(
-            std::path::Path::new("/sys/block").join(c.kname()).exists(),
+            Path::new("/sys/block").join(c.kname()).exists(),
             "{}: a candidate must exist in /sys/block",
             c.kname()
         );
@@ -52,30 +56,69 @@ fn live_candidates_are_structurally_sound() {
     }
 }
 
-/// The system disk never appears.
+/// No candidate is a disk the root filesystem lives on.
 ///
-/// Resolved the same way the filter sees it: the disk whose mount target
-/// is `/` is, by the whitelist rule, excluded. On hosts where `/` is an
-/// overlay or tmpfs (containers), there is no such disk and the test
-/// holds vacuously — which is the correct reading, not a gap: the rule
-/// under test is "no listed disk carries a non-whitelisted mount", and
-/// the strongest observable consequence is asserted below for every
-/// host shape.
+/// The root's source is resolved to whole disks the way the kernel
+/// records the stack: the source node's devt, then `/sys/dev/block/M:N`
+/// followed down through `slaves/` to the disks underneath. This test
+/// used to search the source path for each candidate's name instead,
+/// which checks nothing on an encrypted or LVM root — the source is then
+/// `/dev/mapper/...` and names no disk — and that is exactly the host
+/// shape the picker got wrong (it consulted the disk's own holders and
+/// not its partitions').
+///
+/// Where `/` is an overlay or tmpfs (containers), there is no disk
+/// under it and the test holds vacuously.
 #[test]
 #[cfg_attr(miri, ignore)]
-fn no_candidate_carries_the_root_filesystem() {
+fn no_candidate_is_a_disk_under_the_root_filesystem() {
     let list = candidate_devices().expect("enumeration must succeed");
-    let root_dev = std::fs::read_to_string("/proc/self/mountinfo").ok().and_then(|t| {
-        t.lines()
-            .find(|l| l.split(' ').nth(4) == Some("/"))
-            .and_then(|l| l.split(" - ").nth(1)?.split(' ').nth(1).map(str::to_owned))
-    });
-    if let Some(dev) = root_dev {
-        for c in &list {
-            assert!(
-                !dev.contains(c.kname()),
-                "the root filesystem's device {dev} must not be offered: {c:?}"
-            );
+    let under_root = root_disks();
+    for c in &list {
+        assert!(
+            !under_root.contains(c.kname()),
+            "{} carries the root filesystem (disks under /: {under_root:?}) and must not be \
+             offered: {c:?}",
+            c.kname()
+        );
+    }
+}
+
+/// The whole disks the root filesystem is stored on, through any stack.
+fn root_disks() -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Ok(info) = fs::read_to_string("/proc/self/mountinfo") else { return out };
+    // The last mount at `/` is the one this namespace sees.
+    let Some(line) = info.lines().rfind(|l| l.split(' ').nth(4) == Some("/")) else {
+        return out;
+    };
+    let field3 = line.split(' ').nth(2).unwrap_or_default().to_owned();
+    let source = line.split(" - ").nth(1).and_then(|t| t.split(' ').nth(1)).unwrap_or_default();
+    // btrfs reports an anonymous `0:NN` in field 3; the source node's
+    // own devt is the real one whenever the source is a block device.
+    let devt = fs::metadata(source)
+        .ok()
+        .filter(|m| m.file_type().is_block_device())
+        .map_or(field3, |m| format!("{}:{}", libc::major(m.rdev()), libc::minor(m.rdev())));
+    collect_disks(&Path::new("/sys/dev/block").join(devt), &mut out);
+    out
+}
+
+/// Walk `slaves/` to the bottom of a stack, recording the whole disk of
+/// every leaf: itself, or its parent directory if it is a partition.
+fn collect_disks(node: &Path, out: &mut BTreeSet<String>) {
+    let Ok(real) = fs::canonicalize(node) else { return };
+    let slaves: Vec<_> =
+        fs::read_dir(real.join("slaves")).into_iter().flatten().flatten().collect();
+    if slaves.is_empty() {
+        let disk =
+            if real.join("partition").exists() { real.parent() } else { Some(real.as_path()) };
+        if let Some(name) = disk.and_then(Path::file_name).and_then(|n| n.to_str()) {
+            out.insert(name.to_owned());
+        }
+    } else {
+        for slave in slaves {
+            collect_disks(&Path::new("/sys/class/block").join(slave.file_name()), out);
         }
     }
 }
