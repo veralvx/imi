@@ -30,8 +30,10 @@ stop the run:
 - Reads back exactly the bytes written under the same lock, comparing against a
   fresh decompress of the source image, and reports the absolute byte offset of
   the first mismatch (skippable with `--skip-verification`).
-- Prints a `FATAL` warning naming the interrupted phase if the process is killed
-  or panics while the device is in a partially-written state.
+- Prints a `FATAL` warning naming the interrupted phase if the run is
+  interrupted (Ctrl+C or `SIGTERM`), fails or panics while the device is in a
+  partially-written state. `SIGKILL` cannot be caught, so a process killed that
+  way prints nothing.
 
 For compressed images, decompression runs on a worker thread overlapping the
 device I/O, so the wall-clock cost of decompression is mostly hidden behind the
@@ -187,10 +189,14 @@ and set the `AtomicBool` from your own signal handler. The library never
 installs one: taking over process-wide signal disposition is the
 application's decision, which is why the `imi` binary owns it.
 
-The library writes nothing to a terminal. Progress, phase changes,
-warnings and the destructive-action confirmation all arrive through
-`imi_core::Events`, which you implement — so a GUI renders them its own
-way. `imi_core::run(&config)` uses a silent sink; `run_with(&config,
+The library writes nothing to a terminal, with one exception. Progress,
+phase changes, warnings and the destructive-action confirmation all arrive
+through `imi_core::Events`, which you implement — so a GUI renders them its
+own way. The exception: if a run fails, is cancelled or panics after the wipe
+has begun, dropping the device guard writes a `FATAL` notice to stderr. It is
+the backstop for unwinding, where no error value survives to carry the news;
+on the normal error path the same information is `Error::device_state()`,
+which a GUI should check and show instead. `imi_core::run(&config)` uses a silent sink; `run_with(&config,
 &cancel, &mut ui)` is the full form. Note that `Events::confirm`
 defaults to **refusing**, so an unattended caller sets `Config::yes`.
 
