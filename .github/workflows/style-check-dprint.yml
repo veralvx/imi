@@ -53,9 +53,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Dprint format check
-        uses: dprint/check@v2.7
+        uses: dprint/check@84bad67496489d795764b52b60d0667746b2961f # v2.7
         with:
           config-path: dprint.json
