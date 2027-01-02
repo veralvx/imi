@@ -175,18 +175,25 @@ UX along with it.
 ```
 Cargo.toml              workspace: shared metadata, deps, lints, profiles
 crates/imi-core/        the library
-  src/lib.rs            module tree, `Config`, `run`, public re-exports
+  src/lib.rs            module tree, `run`/`run_with`, public re-exports
   src/config.rs         `Config` — the core's own input type
+  src/error.rs          `Error`, `ErrorKind`, `DeviceState`; `bail!`/`err!`
+  src/events.rs         `Events`, `Phase`, `PhaseOutcome`, `Summary`
   src/common.rs         declares src/common/
   src/common/           infrastructure used by two or more dependents:
-                        aligned, cancel, context, direct_io, geometry,
-                        guard, identity, image, ioctl, mount, sysfs,
-                        testing (cfg(test)), throttle
+                        aligned, cancel, context, devices, direct_io,
+                        geometry, guard, identity, image, ioctl, mount,
+                        session, sysfs, testing (cfg(test)), throttle
   src/phases.rs         declares src/phases/
   src/phases/phase_N.rs one file per phase, each exposing `pub fn run`
+  tests/                public-API, device-listing and root-gated
+                        per-phase (`phase_pipeline`) integration tests
 crates/imi/             the binary
   src/main.rs           parse args, install signal handler, exit code
   src/cli.rs            `clap` surface + `Cli::to_config`
+  src/picker.rs         the interactive device picker, when --dev is omitted
+  src/ui.rs             the `Events` sink: phase lines, warnings, prompt
+  src/progress.rs       the progress bars and their one template
   src/signals.rs        SIGINT/SIGTERM -> the shared cancel flag
   tests/                root-gated loop-device integration tests
 ```
@@ -269,6 +276,7 @@ made — including failure modes that motivated each defence.
 | Automount defense               | `.agents/docs/08-phase-7-automount.md`   |
 | `FlashGuard` lifecycle          | `.agents/docs/09-flashguard.md`          |
 | Aligned buffer, syscall layer   | `.agents/docs/10-aligned-and-ioctls.md`  |
+| Threads in Phases 4 and 5b      | `.agents/docs/11-threading.md`           |
 
 ## Style and idioms
 
@@ -710,12 +718,34 @@ terminal. Every "stderr identical" comparison in this project's history
 is therefore **silent about bar behaviour** — redirecting output hides
 exactly the thing under test.
 
-`.agents/ptycap.py` runs a command under a pseudo-terminal and captures
-what a real terminal would receive, spinner glyphs and cursor control
-included:
+`ptycap.py` runs a command under a pseudo-terminal and captures what a
+real terminal would receive, spinner glyphs and cursor control included.
+It is not tracked: `.agents/tools/` is gitignored local tooling, so a
+fresh clone has to create it. It is short enough to keep here in full:
 
 ```sh
-python3 .agents/ptycap.py ./target/release/imi -i img.xz -d /dev/loop0 --yes --skip-cooldown > out.bin
+mkdir -p .agents/tools && cat > .agents/tools/ptycap.py <<'PY'
+import os, pty, sys, select
+def capture(argv):
+    out = bytearray()
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvp(argv[0], argv); os._exit(127)
+    try:
+        while True:
+            r, _, _ = select.select([fd], [], [], 60)
+            if not r: break
+            try: d = os.read(fd, 65536)
+            except OSError: break
+            if not d: break
+            out += d
+    finally:
+        os.waitpid(pid, 0)
+    return bytes(out)
+if __name__ == "__main__":
+    sys.stdout.buffer.write(capture(sys.argv[1:]))
+PY
+python3 .agents/tools/ptycap.py ./target/release/imi -i img.xz -d /dev/loop0 --yes --skip-cooldown > out.bin
 ```
 
 Capture a baseline from a known-good binary before touching the flash or

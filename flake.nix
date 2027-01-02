@@ -216,7 +216,7 @@
                 # losetup, mkswap, swapon, mount (util-linux) and mkfs.ext4 (e2fsprogs)
                 pkgs.util-linux
                 pkgs.e2fsprogs
-                # .agents/ptycap.py, which captures the progress bars under a pseudo-terminal
+                # ptycap.py (AGENTS.md carries it), which captures the progress bars under a pty
                 pkgs.python3
               ];
             };

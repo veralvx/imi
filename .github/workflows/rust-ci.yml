@@ -190,6 +190,15 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all -- --check
 
+  doc-paths:
+    name: Doc paths
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Every path the docs name exists
+        run: .github/scripts/check-doc-paths.sh
+
   docs:
     name: Docs
     runs-on: ubuntu-latest

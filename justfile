@@ -5,7 +5,10 @@ default:
 # Runs Miri when present; always reports what it could not verify.
 #   just ub            -> everything
 #   just ub aligned    -> filter to matching tests
+# The script is local tooling: .agents/tools/ is gitignored, so a fresh
+# clone does not have it. `just miri` is the part CI runs.
 ub filter='':
+    @test -x .agents/tools/ub-check.sh || { echo "just ub: .agents/tools/ub-check.sh is untracked local tooling and is not in this checkout; run 'just miri' for the Miri checks CI runs" >&2; exit 1; }
     ./.agents/tools/ub-check.sh {{filter}}
 
 
@@ -71,6 +74,10 @@ cog:
 dprint-check:
   dprint check
 
+# every .agents/, .github/ and crates/ path the docs name exists
+doc-paths-check:
+  .github/scripts/check-doc-paths.sh
+
 audit:
   cargo audit
 
@@ -82,6 +89,7 @@ checks:
   just fmt-check
   just docs-check
   just dprint-check
+  just doc-paths-check
   just cog
   just audit
 
